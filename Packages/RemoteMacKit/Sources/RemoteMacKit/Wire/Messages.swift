@@ -1,0 +1,284 @@
+import Foundation
+
+// MARK: - Input
+
+/// Keyboard / pointer events sent from the viewer to the host.
+/// Positions are normalised to the captured display (0…1, origin top-left).
+public enum InputEvent: Equatable {
+    case mouseMove(x: Float, y: Float, dx: Float, dy: Float)
+    /// button: 0 left, 1 right, 2+ other.
+    case mouseButton(button: UInt8, down: Bool, x: Float, y: Float, clickCount: UInt8, modifiers: UInt32)
+    /// Pixel-precise scroll with the trackpad gesture/momentum phases preserved so the
+    /// host gets the same inertial scrolling a local trackpad would produce.
+    case scroll(dx: Float, dy: Float, phase: UInt8, momentumPhase: UInt8, continuous: Bool, x: Float, y: Float, modifiers: UInt32)
+    case key(code: UInt16, down: Bool, isRepeat: Bool, modifiers: UInt32)
+    case flagsChanged(code: UInt16, modifiers: UInt32)
+    /// Trackpad pinch (NSEvent.magnification delta) with gesture phase.
+    case magnify(delta: Float, phase: UInt8)
+
+    func encode(into w: inout ByteWriter) {
+        switch self {
+        case let .mouseMove(x, y, dx, dy):
+            w.u8(1); w.f32(x); w.f32(y); w.f32(dx); w.f32(dy)
+        case let .mouseButton(button, down, x, y, clickCount, modifiers):
+            w.u8(2); w.u8(button); w.bool(down); w.f32(x); w.f32(y); w.u8(clickCount); w.u32(modifiers)
+        case let .scroll(dx, dy, phase, momentumPhase, continuous, x, y, modifiers):
+            w.u8(3); w.f32(dx); w.f32(dy); w.u8(phase); w.u8(momentumPhase); w.bool(continuous); w.f32(x); w.f32(y); w.u32(modifiers)
+        case let .key(code, down, isRepeat, modifiers):
+            w.u8(4); w.u16(code); w.bool(down); w.bool(isRepeat); w.u32(modifiers)
+        case let .flagsChanged(code, modifiers):
+            w.u8(5); w.u16(code); w.u32(modifiers)
+        case let .magnify(delta, phase):
+            w.u8(6); w.f32(delta); w.u8(phase)
+        }
+    }
+
+    static func decode(from r: inout ByteReader) throws -> InputEvent {
+        switch try r.u8() {
+        case 1: return .mouseMove(x: try r.f32(), y: try r.f32(), dx: try r.f32(), dy: try r.f32())
+        case 2: return .mouseButton(button: try r.u8(), down: try r.bool(), x: try r.f32(), y: try r.f32(), clickCount: try r.u8(), modifiers: try r.u32())
+        case 3: return .scroll(dx: try r.f32(), dy: try r.f32(), phase: try r.u8(), momentumPhase: try r.u8(), continuous: try r.bool(), x: try r.f32(), y: try r.f32(), modifiers: try r.u32())
+        case 4: return .key(code: try r.u16(), down: try r.bool(), isRepeat: try r.bool(), modifiers: try r.u32())
+        case 5: return .flagsChanged(code: try r.u16(), modifiers: try r.u32())
+        case 6: return .magnify(delta: try r.f32(), phase: try r.u8())
+        default: throw WireError.unknownType
+        }
+    }
+}
+
+public enum WireError: Error { case unknownType, malformed }
+
+// MARK: - Session setup
+
+public enum VideoCodec: UInt8, Equatable, Sendable {
+    case hevc = 1
+    case h264 = 2
+}
+
+/// What the viewer would like the host to stream. Sent in the hello and again whenever
+/// the viewer window changes size or the user changes a quality setting.
+public struct VideoRequest: Equatable {
+    /// Viewer drawable size in pixels. The host never streams more pixels than this.
+    public var viewportWidth: UInt16
+    public var viewportHeight: UInt16
+    public var maxFPS: UInt8
+    public var maxBitrateKbps: UInt32
+    /// Ask for 4:4:4 chroma (sharper coloured text) when both ends support it.
+    public var prefer444: Bool
+    /// Viewer draws the pointer itself (zero-latency cursor); host leaves it out of the video.
+    public var clientSideCursor: Bool
+    /// Cap on the long edge of the stream in pixels (0 = no cap beyond the viewport).
+    public var maxLongEdge: UInt16
+
+    public init(viewportWidth: UInt16, viewportHeight: UInt16, maxFPS: UInt8 = 60, maxBitrateKbps: UInt32 = 40_000,
+                prefer444: Bool = false, clientSideCursor: Bool = true, maxLongEdge: UInt16 = 0) {
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+        self.maxFPS = maxFPS
+        self.maxBitrateKbps = maxBitrateKbps
+        self.prefer444 = prefer444
+        self.clientSideCursor = clientSideCursor
+        self.maxLongEdge = maxLongEdge
+    }
+
+    func encode(into w: inout ByteWriter) {
+        w.u16(viewportWidth); w.u16(viewportHeight); w.u8(maxFPS); w.u32(maxBitrateKbps)
+        w.bool(prefer444); w.bool(clientSideCursor); w.u16(maxLongEdge)
+    }
+    static func decode(from r: inout ByteReader) throws -> VideoRequest {
+        VideoRequest(viewportWidth: try r.u16(), viewportHeight: try r.u16(), maxFPS: try r.u8(), maxBitrateKbps: try r.u32(),
+                     prefer444: try r.bool(), clientSideCursor: try r.bool(), maxLongEdge: try r.u16())
+    }
+}
+
+public struct Hello: Equatable {
+    public var clientName: String
+    public var appVersion: String
+    public var video: VideoRequest
+    public init(clientName: String, appVersion: String, video: VideoRequest) {
+        self.clientName = clientName
+        self.appVersion = appVersion
+        self.video = video
+    }
+}
+
+public struct Welcome: Equatable {
+    public var hostName: String
+    public var appVersion: String
+    public var udpPort: UInt16
+    /// Random token the viewer echoes in its first UDP datagram to bind the media flow.
+    public var sessionToken: Data
+    public var hasVirtualCamera: Bool
+    public var hasVirtualMic: Bool
+    public init(hostName: String, appVersion: String, udpPort: UInt16, sessionToken: Data, hasVirtualCamera: Bool, hasVirtualMic: Bool) {
+        self.hostName = hostName
+        self.appVersion = appVersion
+        self.udpPort = udpPort
+        self.sessionToken = sessionToken
+        self.hasVirtualCamera = hasVirtualCamera
+        self.hasVirtualMic = hasVirtualMic
+    }
+}
+
+/// Describes the stream the host is currently producing.
+public struct StreamInfo: Equatable {
+    public var width: UInt16
+    public var height: UInt16
+    public var displayPointsWidth: UInt16
+    public var displayPointsHeight: UInt16
+    public var fps: UInt8
+    public var codec: VideoCodec
+    public var chroma444: Bool
+    /// True when the host is compositing the pointer into the video (viewer should hide its own).
+    public var cursorInVideo: Bool
+    public init(width: UInt16, height: UInt16, displayPointsWidth: UInt16, displayPointsHeight: UInt16, fps: UInt8,
+                codec: VideoCodec, chroma444: Bool, cursorInVideo: Bool) {
+        self.width = width
+        self.height = height
+        self.displayPointsWidth = displayPointsWidth
+        self.displayPointsHeight = displayPointsHeight
+        self.fps = fps
+        self.codec = codec
+        self.chroma444 = chroma444
+        self.cursorInVideo = cursorInVideo
+    }
+}
+
+public struct CursorShape: Equatable {
+    public var id: UInt64
+    public var hotX: Float
+    public var hotY: Float
+    /// Size in points.
+    public var width: Float
+    public var height: Float
+    /// PNG data; empty when the viewer is expected to have `id` cached already.
+    public var png: Data
+    public init(id: UInt64, hotX: Float, hotY: Float, width: Float, height: Float, png: Data) {
+        self.id = id
+        self.hotX = hotX
+        self.hotY = hotY
+        self.width = width
+        self.height = height
+        self.png = png
+    }
+}
+
+/// Periodic feedback from whichever side is receiving a video stream.
+public struct ReceiverReport: Equatable {
+    public var framesDelivered: UInt32
+    public var packetsReceived: UInt32
+    public var packetsLost: UInt32
+    public var keyframeRequests: UInt32
+    /// Smoothed queueing delay above the path's observed minimum, in ms.
+    public var excessDelayMs: Float
+    public var rttMs: Float
+    public init(framesDelivered: UInt32, packetsReceived: UInt32, packetsLost: UInt32, keyframeRequests: UInt32, excessDelayMs: Float, rttMs: Float) {
+        self.framesDelivered = framesDelivered
+        self.packetsReceived = packetsReceived
+        self.packetsLost = packetsLost
+        self.keyframeRequests = keyframeRequests
+        self.excessDelayMs = excessDelayMs
+        self.rttMs = rttMs
+    }
+}
+
+// MARK: - Control messages
+
+public enum ControlMessage: Equatable {
+    case hello(Hello)
+    case welcome(Welcome)
+    case reject(reason: String)
+    case input(InputEvent)
+    case videoRequest(VideoRequest)
+    case streamInfo(StreamInfo)
+    /// Receiver asks the sender of a video stream for a fresh keyframe.
+    case requestKeyframe
+    case cursorShape(CursorShape)
+    case cursorVisible(Bool)
+    /// Host tells the viewer whether an app on the host has the virtual camera / mic open.
+    case deviceDemand(camera: Bool, microphone: Bool)
+    /// Viewer tells the host what it is currently sending.
+    case uplinkState(camera: Bool, microphone: Bool)
+    case receiverReport(ReceiverReport)
+    case clipboard(String)
+    case bye(reason: String)
+
+    public func encoded() -> Data {
+        var w = ByteWriter(capacity: 64)
+        switch self {
+        case let .hello(h):
+            w.u8(1); w.string(h.clientName); w.string(h.appVersion); h.video.encode(into: &w)
+        case let .welcome(m):
+            w.u8(2); w.string(m.hostName); w.string(m.appVersion); w.u16(m.udpPort); w.blob(m.sessionToken)
+            w.bool(m.hasVirtualCamera); w.bool(m.hasVirtualMic)
+        case let .reject(reason):
+            w.u8(3); w.string(reason)
+        case let .input(e):
+            w.u8(4); e.encode(into: &w)
+        case let .videoRequest(v):
+            w.u8(5); v.encode(into: &w)
+        case let .streamInfo(s):
+            w.u8(6); w.u16(s.width); w.u16(s.height); w.u16(s.displayPointsWidth); w.u16(s.displayPointsHeight)
+            w.u8(s.fps); w.u8(s.codec.rawValue); w.bool(s.chroma444); w.bool(s.cursorInVideo)
+        case .requestKeyframe:
+            w.u8(7)
+        case let .cursorShape(c):
+            w.u8(8); w.u64(c.id); w.f32(c.hotX); w.f32(c.hotY); w.f32(c.width); w.f32(c.height); w.blob(c.png)
+        case let .cursorVisible(v):
+            w.u8(9); w.bool(v)
+        case let .deviceDemand(camera, microphone):
+            w.u8(10); w.bool(camera); w.bool(microphone)
+        case let .uplinkState(camera, microphone):
+            w.u8(11); w.bool(camera); w.bool(microphone)
+        case let .receiverReport(r):
+            w.u8(12); w.u32(r.framesDelivered); w.u32(r.packetsReceived); w.u32(r.packetsLost); w.u32(r.keyframeRequests)
+            w.f32(r.excessDelayMs); w.f32(r.rttMs)
+        case let .clipboard(s):
+            w.u8(13); w.blob(Data(s.utf8))
+        case let .bye(reason):
+            w.u8(14); w.string(reason)
+        }
+        return w.data
+    }
+
+    public init(decoding data: Data) throws {
+        var r = ByteReader(data)
+        switch try r.u8() {
+        case 1:
+            self = .hello(Hello(clientName: try r.string(), appVersion: try r.string(), video: try VideoRequest.decode(from: &r)))
+        case 2:
+            self = .welcome(Welcome(hostName: try r.string(), appVersion: try r.string(), udpPort: try r.u16(), sessionToken: try r.blob(),
+                                    hasVirtualCamera: try r.bool(), hasVirtualMic: try r.bool()))
+        case 3:
+            self = .reject(reason: try r.string())
+        case 4:
+            self = .input(try InputEvent.decode(from: &r))
+        case 5:
+            self = .videoRequest(try VideoRequest.decode(from: &r))
+        case 6:
+            let w = try r.u16(), h = try r.u16(), pw = try r.u16(), ph = try r.u16(), fps = try r.u8()
+            guard let codec = VideoCodec(rawValue: try r.u8()) else { throw WireError.malformed }
+            self = .streamInfo(StreamInfo(width: w, height: h, displayPointsWidth: pw, displayPointsHeight: ph, fps: fps, codec: codec,
+                                          chroma444: try r.bool(), cursorInVideo: try r.bool()))
+        case 7:
+            self = .requestKeyframe
+        case 8:
+            self = .cursorShape(CursorShape(id: try r.u64(), hotX: try r.f32(), hotY: try r.f32(), width: try r.f32(), height: try r.f32(), png: try r.blob()))
+        case 9:
+            self = .cursorVisible(try r.bool())
+        case 10:
+            self = .deviceDemand(camera: try r.bool(), microphone: try r.bool())
+        case 11:
+            self = .uplinkState(camera: try r.bool(), microphone: try r.bool())
+        case 12:
+            self = .receiverReport(ReceiverReport(framesDelivered: try r.u32(), packetsReceived: try r.u32(), packetsLost: try r.u32(),
+                                                  keyframeRequests: try r.u32(), excessDelayMs: try r.f32(), rttMs: try r.f32()))
+        case 13:
+            self = .clipboard(String(decoding: try r.blob(), as: UTF8.self))
+        case 14:
+            self = .bye(reason: try r.string())
+        default:
+            throw WireError.unknownType
+        }
+    }
+}

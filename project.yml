@@ -1,0 +1,90 @@
+name: RemoteMac
+options:
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    DEAD_CODE_STRIPPING: YES
+    GENERATE_INFOPLIST_FILE: NO
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+packages:
+  RemoteMacKit:
+    path: Packages/RemoteMacKit
+targets:
+  RemoteMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources/AppIcon.icns
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RM_BUNDLE_ID)
+        PRODUCT_NAME: RemoteMac
+        INFOPLIST_FILE: App/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: $(RM_APP_ENTITLEMENTS_$(RM_SIGNING))
+        RM_APP_ENTITLEMENTS_local: App/Resources/RemoteMac-NoExtension.entitlements
+        RM_APP_ENTITLEMENTS_team: App/Resources/RemoteMac.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+    dependencies:
+      - package: RemoteMacKit
+        product: RemoteMacKit
+      - target: CameraExtension
+      - target: RemoteMacAudio
+
+  CameraExtension:
+    type: system-extension
+    platform: macOS
+    sources:
+      - path: CameraExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RM_BUNDLE_ID).CameraExtension
+        PRODUCT_NAME: $(RM_BUNDLE_ID).CameraExtension
+        PRODUCT_MODULE_NAME: CameraExtension
+        INFOPLIST_FILE: CameraExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: CameraExtension/CameraExtension.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
+
+  RemoteMacAudio:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: AudioDriver
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RM_BUNDLE_ID).audiodriver
+        PRODUCT_NAME: RemoteMacAudio
+        WRAPPER_EXTENSION: driver
+        INFOPLIST_FILE: AudioDriver/Info.plist
+        GCC_OPTIMIZATION_LEVEL: "2"
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: CoreAudio.framework
+      - sdk: CoreFoundation.framework
+schemes:
+  RemoteMac:
+    build:
+      targets:
+        RemoteMac: all
+    run:
+      config: Release

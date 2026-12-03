@@ -1,0 +1,234 @@
+import AppKit
+import RemoteMacKit
+import SwiftUI
+
+@main
+struct RemoteMacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var model = AppModel.shared
+
+    var body: some Scene {
+        Window("RemoteMac", id: "main") {
+            MainView()
+                .environmentObject(model)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+
+        MenuBarExtra {
+            MenuBarContent()
+                .environmentObject(model)
+        } label: {
+            Image(systemName: model.connectedClient != nil ? "rectangle.inset.filled.and.person.filled" : "macbook.and.iphone")
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var selfTest: SelfTest?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let arguments = LaunchArguments.parse()
+        if let seconds = arguments.selfTestSeconds {
+            Log.mirrorToStderr = true
+            let test = SelfTest(seconds: seconds, port: arguments.port ?? 47990)
+            selfTest = test
+            test.run()
+            return
+        }
+        AppModel.shared.start(arguments: arguments)
+    }
+
+    /// Keep serving from the menu bar when the window is closed.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { true }
+}
+
+private struct MenuBarContent: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        switch model.hostStatus {
+        case .off:
+            Text("Not sharing this Mac")
+        case .starting:
+            Text("Starting…")
+        case .listening:
+            Text(model.connectedClient.map { "Controlled by \($0)" } ?? "Sharing: waiting for a viewer")
+        case let .failed(message):
+            Text("Sharing failed: \(message)")
+        }
+        if model.connectedClient != nil {
+            Button("Disconnect Viewer") { model.disconnectClient() }
+        }
+        Toggle("Share This Mac", isOn: $model.hostEnabled)
+        Divider()
+        Button("Open RemoteMac…") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Button("Quit RemoteMac") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+/// `--selftest N`: run a host and a viewer in this process over loopback for N seconds using the
+/// real capture, encode, transport, decode and display path, then print what happened and exit.
+///
+/// Environment: REMOTEMAC_QUALITY=fast|balanced|sharp, REMOTEMAC_444=1, REMOTEMAC_FPS=n, REMOTEMAC_SMOOTH=0,
+/// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
+/// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission).
+final class SelfTest {
+    private let seconds: Double
+    private let port: UInt16
+    private let server = HostServer()
+    private var session: ViewerSession?
+    private var window: NSWindow?
+    private var samples: [ViewerStats] = []
+    private var timer: Timer?
+    private var inputResult = "not run"
+    private var testMic = false
+    private var micPackets = 0
+    private var micPeak: Float = 0
+    private var failures: [String] = []
+
+    init(seconds: Double, port: UInt16) {
+        self.seconds = seconds
+        self.port = port
+    }
+
+    func run() {
+        setvbuf(stdout, nil, _IOLBF, 0) // line-buffered even when piped, so progress is visible live
+        let env = ProcessInfo.processInfo.environment
+        let key = AccessKey.generate()
+        print("selftest: screen recording=\(CGPreflightScreenCaptureAccess()) accessibility=\(CGPreflightPostEventAccess()) " +
+              "virtual camera=\(VirtualCameraFeeder.isAvailable) virtual mic=\(VirtualMic.isAvailable)")
+        server.onEvent = { event in print("selftest host: \(event)") }
+        server.start(config: HostConfiguration(accessKey: key, hostName: "selftest", port: port, muteSpeakers: false, advertise: false))
+
+        var settings = ViewerSettings()
+        settings.cameraMode = .off
+        settings.micMode = .off
+        settings.playAudio = false
+        settings.syncClipboard = false
+        settings.viewOnly = true // host and viewer are the same Mac: forwarding the pointer would fight the real one
+        if let q = env["REMOTEMAC_QUALITY"].flatMap(StreamQuality.init(rawValue:)) { settings.quality = q }
+        if env["REMOTEMAC_444"] != nil { settings.chroma444 = true }
+        if env["REMOTEMAC_SMOOTH"] == "0" { settings.smoothPlayout = false }
+        if let fps = env["REMOTEMAC_FPS"].flatMap({ Int($0) }) { settings.maxFPS = fps }
+        testMic = env["REMOTEMAC_TEST_MIC"] != nil
+        if testMic { settings.micMode = .on }
+        let session = ViewerSession(target: .address(host: "127.0.0.1", port: port), accessKey: key, settings: settings)
+        session.assumeHostDevices = testMic
+        self.session = session
+
+        // A real window, so frames go all the way to the display layer.
+        let view = RemoteDisplayView(session: session)
+        // The test picture has to really be on screen for the capture to see it change, whatever is in
+        // front — including another app's full-screen Space. Only a non-activating panel owned by an
+        // accessory app is allowed there.
+        NSApp.setActivationPolicy(.accessory)
+        let window = NSPanel(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800), styleMask: [.titled, .resizable, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.title = "RemoteMac self-test"
+        window.contentView = view
+        window.level = .statusBar
+        window.hidesOnDeactivate = false
+        window.isFloatingPanel = true
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        window.orderFrontRegardless()
+        self.window = window
+
+        // Something that changes on every display refresh, so the capture has a full-rate stream to carry.
+        let mover = CALayer()
+        mover.backgroundColor = NSColor.systemOrange.cgColor
+        mover.frame = CGRect(x: 0, y: 0, width: 60, height: 12)
+        mover.zPosition = 10
+        view.layer?.addSublayer(mover)
+        let slide = CABasicAnimation(keyPath: "position.x")
+        slide.fromValue = 30
+        slide.toValue = 1250
+        slide.duration = 1.5
+        slide.autoreverses = true
+        slide.repeatCount = .infinity
+        mover.add(slide, forKey: "slide")
+
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let s = self.session else { return }
+            if s.state == .connected, s.stats.fps > 0 { self.samples.append(s.stats) }
+            print(String(format: "selftest viewer: state=%@ %dx%d%@ fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d",
+                         "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", s.stats.fps, s.stats.latencyMs, s.stats.latencyP95Ms,
+                         s.stats.frameIntervalP95Ms, s.stats.frameIntervalMaxMs, s.stats.playoutDelayMs, s.stats.decodeMs, s.stats.bitrateMbps, s.stats.rttMs,
+                         s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets))
+            if let h = self.server.currentStats {
+                print(String(format: "selftest host:   %dx%d fps=%.0f encode=%.1fms bitrate=%.1f/%.0fMbps  mic packets=%d peak=%.3f (viewer mic live=%@)",
+                             h.width, h.height, h.fps, h.encodeMs, h.bitrateMbps, h.targetMbps, h.micPackets, h.micPeak, "\(s.micLive)"))
+                self.micPackets = h.micPackets
+                self.micPeak = max(self.micPeak, h.micPeak)
+            }
+        }
+        if env["REMOTEMAC_TEST_INPUT"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + min(3, seconds / 2)) { [weak self] in self?.testInput() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.finish() }
+    }
+
+    /// Sends a pointer move and an F19 key press through the whole chain and checks the system saw them.
+    private func testInput() {
+        guard let session, session.state == .connected else {
+            failures.append("input: not connected")
+            return
+        }
+        let original = CGEvent(source: nil)?.location ?? .zero
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let expected = CGPoint(x: bounds.minX + bounds.width * 0.25, y: bounds.minY + bounds.height * 0.75)
+        session.send(.mouseMove(x: 0.25, y: 0.75, dx: 0, dy: 0), force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [self] in
+            let landed = CGEvent(source: nil)?.location ?? .zero
+            let moved = abs(landed.x - expected.x) < 2 && abs(landed.y - expected.y) < 2
+            CGWarpMouseCursorPosition(original)
+            session.send(.key(code: 80, down: true, isRepeat: false, modifiers: 0), force: true) // F19: bound to nothing
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [self] in
+                let down = CGEventSource.keyState(.combinedSessionState, key: 80)
+                session.send(.key(code: 80, down: false, isRepeat: false, modifiers: 0), force: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [self] in
+                    let up = !CGEventSource.keyState(.combinedSessionState, key: 80)
+                    inputResult = "pointer \(moved ? "ok" : "FAILED (at \(landed), wanted \(expected))"), key down \(down ? "ok" : "FAILED"), key up \(up ? "ok" : "FAILED")"
+                    if !(moved && down && up) { failures.append("input: \(inputResult)") }
+                }
+            }
+        }
+    }
+
+    private func finish() {
+        timer?.invalidate()
+        // Skip the first second: it includes connection set-up and the first keyframe.
+        let steady = Array(samples.dropFirst())
+        if steady.isEmpty { failures.append("no video was decoded (state: \(String(describing: session?.state)))") }
+        if !steady.isEmpty {
+            let fps = steady.map(\.fps).reduce(0, +) / Double(steady.count)
+            let latency = steady.map(\.latencyMs).sorted()[steady.count / 2]
+            let latencyP95 = steady.map(\.latencyP95Ms).max() ?? 0
+            let pacing = steady.map(\.frameIntervalP95Ms).sorted()[steady.count / 2]
+            let worstGap = steady.map(\.frameIntervalMaxMs).max() ?? 0
+            print(String(format: "selftest summary: %d s steady, mean %.1f fps, latency median %.1f ms / worst p95 %.1f ms, frame spacing p95 %.1f ms / worst %.1f ms, audio packets %d, input: %@",
+                         steady.count, fps, latency, latencyP95, pacing, worstGap, steady.last?.audioPackets ?? 0, inputResult))
+            if (steady.last?.audioPackets ?? 0) == 0 { failures.append("no system audio arrived") }
+            if testMic {
+                print(String(format: "selftest microphone: %d packets reached the host (%.0f/s expected 200), peak level %.3f", micPackets, Double(micPackets) / Double(max(1, samples.count)), micPeak))
+                if micPackets < 100 * steady.count { failures.append("microphone audio did not reach the host") }
+                if micPeak <= 0 { failures.append("microphone audio was pure silence") }
+            }
+        }
+        print(failures.isEmpty ? "selftest result: PASS" : "selftest result: FAIL  \(failures.joined(separator: "; "))")
+        session?.disconnect()
+        server.stop()
+        let ok = failures.isEmpty
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(ok ? 0 : 1) }
+    }
+}

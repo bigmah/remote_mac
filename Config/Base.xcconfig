@@ -1,0 +1,24 @@
+// Signing mode.
+//   local : ad-hoc signature, no Apple Developer account involved. Everything works except the
+//           virtual camera (a system extension has to be signed by a developer team).
+//   team  : signed by the team below with automatic provisioning. Needed for the virtual camera.
+// Override any of these in Config/Local.xcconfig (not checked in) rather than editing this file.
+RM_SIGNING = local
+RM_TEAM = ABTR54GY4X
+// The app's bundle identifier. The camera extension and audio driver append to it.
+RM_BUNDLE_ID = com.remotemac.app
+RM_APP_GROUP = $(RM_BUNDLE_ID)
+
+CODE_SIGN_STYLE = $(RM_STYLE_$(RM_SIGNING))
+RM_STYLE_local = Manual
+RM_STYLE_team = Automatic
+
+CODE_SIGN_IDENTITY = $(RM_IDENTITY_$(RM_SIGNING))
+RM_IDENTITY_local = -
+RM_IDENTITY_team = Apple Development
+
+DEVELOPMENT_TEAM = $(RM_TEAM_$(RM_SIGNING))
+RM_TEAM_local =
+RM_TEAM_team = $(RM_TEAM)
+
+#include? "Local.xcconfig"
