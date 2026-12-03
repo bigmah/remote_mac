@@ -9,6 +9,14 @@ virtual devices: **RemoteMac Camera** and **RemoteMac Microphone**.
 
 One app does both jobs; each Mac picks its role in the window.
 
+## Install
+
+    curl -fsSL https://raw.githubusercontent.com/bigmah/remote_mac/main/install.sh | bash
+
+Builds the current source and puts `RemoteMac.app` in `/Applications`; run it again to update. It needs
+Xcode, and installs xcodegen with Homebrew if it is missing. For a team-signed build (see below) end the
+line with `bash -s -- team`.
+
 ## Build
 
 Needs Xcode and [xcodegen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
