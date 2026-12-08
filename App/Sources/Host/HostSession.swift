@@ -59,20 +59,60 @@ final class HostSession {
     private var activity: NSObjectProtocol?
 
     // Video — touched on captureQueue unless noted.
+    private enum FrameKind {
+        /// Fresh from the screen.
+        case captured
+        /// The newest captured frame again: it was skipped while the encoder was busy.
+        case retry
+        /// The picture the viewer already has, encoded again so it sharpens (or to carry a keyframe).
+        case still
+    }
+
+    /// The hardware encoder is pipelined: at high frame rates the next frame goes in before the previous one
+    /// is out. A third would only queue behind them — and once frames queue inside an encoder that is near
+    /// its limit they never drain, so everything after is late. It waits here instead, where a newer frame
+    /// can replace it.
+    private static let maxInFlight = 2
+    /// Upper bound on re-encodes of one still picture (it normally settles after ~20).
+    private static let maxStills = 40
+
     private let stateLock = UnfairLock()
     private var encoder: VideoEncoder? // guarded by stateLock for cross-queue use
     private var lastFrame: CVPixelBuffer?
+    private var lastFrameMicros: UInt64 = 0
+    private var lastMotion: Double = 0
     private var lastSubmit: Double = 0
-    private var refreshesLeft = 0
+    private var stillsLeft = 0
     private var inFlight = 0 // guarded by stateLock
+    private var skippedNewest = false // guarded by stateLock: the newest captured frame is still waiting for the encoder
+    private var settledStills = 0 // guarded by stateLock: re-encodes in a row that had nothing left to add
     private var wantKeyframeNow = false // guarded by stateLock
     private var refreshTimer: DispatchSourceTimer?
     private var clientCursor = false
     private var streamInfoSent: StreamInfo?
 
-    // Rate control — session queue.
+    // Frame-rate governor (captureQueue): notices when the encoder can't keep up with the frame rate.
+    private var governorWindowStart: Double = 0
+    private var governorFrames = 0
+    private var governorLost = 0
+    private var governorLostHistory: [Int] = [] // frames lost in each of the last few one-second windows
+    private var governorSlowWindows = 0
+    private var governorEncodeTotal: Double = 0 // guarded by stateLock: encode times of captured frames this window
+    private var governorEncodeCount = 0 // guarded by stateLock
+    // Session queue. The cap, and the viewport it was found for (a smaller picture may manage more).
+    private var fpsCap: Int?
+    private var fpsCapViewport = 0
+    private var fpsRetryAt: Double? // when to try the full frame rate again (the encoder may only have been busy)
+    private var fpsRetryInterval: Double = 60
+    private var fpsRetriesLeft = 4
+    private var fpsRestoredAt: Double = -.infinity
+    private var streamFPS = 60 // guarded by stateLock: what the capture is currently asked to deliver
+
+    // Rate control — guarded by stateLock.
     private var bitrate = BitrateController(start: 20_000_000, minimum: 2_000_000, maximum: 40_000_000)
-    private var lastReport: ReceiverReport?
+    private var viewerMaxBitrate = 40_000_000
+    private var streamMaxBitrate = 40_000_000
+    private var lastReport: ReceiverReport? // session queue
 
     // Audio.
     private let audioPacketizer = PCMPacketizer(channels: 2)
@@ -202,8 +242,17 @@ final class HostSession {
             forceKeyframe()
         case let .videoRequest(r):
             guard r != request else { return }
+            // A different picture may manage a frame rate the old one could not: let it try again.
+            let viewport = Int(r.viewportWidth) * Int(r.viewportHeight)
+            if fpsCap != nil, r.maxFPS != request.maxFPS || r.prefer444 != request.prefer444 || r.maxLongEdge != request.maxLongEdge
+                || viewport * 10 < fpsCapViewport * 9 {
+                fpsCap = nil
+                fpsRetryAt = nil
+                fpsRetryInterval = 60
+                fpsRetriesLeft = 4
+            }
             request = r
-            bitrate.setMaximum(Int(r.maxBitrateKbps) * 1000)
+            setBitrateCeiling(viewer: Int(r.maxBitrateKbps) * 1000)
             reconfigureCapture()
         case let .receiverReport(r):
             handleReport(r)
@@ -232,20 +281,46 @@ final class HostSession {
             }
         }
         clientCursor = request.clientSideCursor && CursorMonitor.isSupported
-        return ScreenCapturer.Config(maxWidth: maxW, maxHeight: maxH, fps: Int(min(max(request.maxFPS, 15), 120)), showCursor: !clientCursor,
+        let fps = min(Int(min(max(request.maxFPS, 15), 120)), fpsCap ?? 120)
+        stateLock.withLock { streamFPS = fps }
+        return ScreenCapturer.Config(maxWidth: maxW, maxHeight: maxH, fps: fps, showCursor: !clientCursor,
                                      pixelFormat: request.prefer444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    }
+
+    /// The most the stream may use: what the viewer allows, and no more than this picture can put to use.
+    private func setBitrateCeiling(viewer: Int? = nil, stream: Int? = nil) {
+        let (current, encoder): (Int, VideoEncoder?) = stateLock.withLock {
+            if let viewer { viewerMaxBitrate = viewer }
+            if let stream { streamMaxBitrate = stream }
+            bitrate.setMaximum(min(viewerMaxBitrate, streamMaxBitrate))
+            return (bitrate.current, self.encoder)
+        }
+        encoder?.setBitrate(current)
+    }
+
+    /// Enough for fast-scrolling text to stay clean at this size and frame rate: about 0.2 bits per pixel
+    /// per frame at 60 fps. Frames that follow each other more closely differ less, so 120 fps needs
+    /// well under twice that. A still screen uses a small fraction of it either way.
+    static func bitrateCeiling(width: Int, height: Int, fps: Int) -> Int {
+        let perSecond = Double(width * height) * 0.2 * 60
+        let rateFactor = fps > 60 ? 1.35 : max(0.6, Double(fps) / 60)
+        return max(8_000_000, Int(perSecond * rateFactor))
     }
 
     private func beginStreaming() {
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
                                                          reason: "RemoteMac session with \(clientName)")
-        bitrate = BitrateController(start: 20_000_000, minimum: 2_000_000, maximum: max(2_000_000, Int(request.maxBitrateKbps) * 1000))
+        stateLock.withLock {
+            viewerMaxBitrate = max(2_000_000, Int(request.maxBitrateKbps) * 1000)
+            streamMaxBitrate = viewerMaxBitrate // refined once the stream's size is known
+            bitrate = BitrateController(start: 20_000_000, minimum: 2_000_000, maximum: viewerMaxBitrate)
+        }
         injector.wakeDisplay() // a sleeping display captures as black
         if config.muteSpeakers { muter.mute() }
 
         capturer.onFrame = { [weak self] buffer, micros in
             // Hop to our own queue so capture, idle refresh and encoder rebuilds are serialised.
-            self?.captureQueue.async { self?.submit(buffer, captureMicros: micros, isRefresh: false) }
+            self?.captureQueue.async { self?.submit(buffer, captureMicros: micros, kind: .captured) }
         }
         audioPacketizer.onPacket = { [weak self] data, timestamp in self?.transport?.sendAudio(data, timestamp: timestamp) }
         capturer.onAudio = { [weak self] sample in self?.handleSystemAudio(sample) }
@@ -280,10 +355,10 @@ final class HostSession {
             self.clipboard.start { [weak self] text in self?.control.send(.clipboard(text)) }
         }
 
-        // Idle refresh: once the screen stops changing, re-encode the last frame a couple of
-        // times so text sharpens up to full quality instead of staying at "motion" quality.
+        // Idle refresh: once the screen stops changing, keep re-encoding the last frame until the encoder has
+        // nothing left to add, so text sharpens up to full quality instead of staying at "motion" quality.
         let refresh = DispatchSource.makeTimerSource(queue: captureQueue)
-        refresh.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(40), leeway: .milliseconds(5))
+        refresh.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(30), leeway: .milliseconds(3))
         refresh.setEventHandler { [weak self] in self?.idleTick() }
         refresh.resume()
         refreshTimer = refresh
@@ -301,53 +376,133 @@ final class HostSession {
 
     private func reconfigureCapture() {
         let config = captureConfig()
-        let cursorWasClient = streamInfoSent?.cursorInVideo == false
         Task { [weak self] in
             guard let self else { return }
             if let geometry = try? await self.capturer.update(config: config) {
                 self.queue.async { self.injector.setDisplayBounds(geometry.bounds) }
             }
-            // Chroma / cursor mode may have changed even if the size didn't: force a new encoder.
             self.captureQueue.async {
-                if cursorWasClient != self.clientCursor || self.encoder?.settings.chroma444 != self.request.prefer444 {
-                    self.stateLock.withLock { self.encoder?.invalidate(); self.encoder = nil }
-                    if let frame = self.lastFrame { self.submit(frame, captureMicros: Clock.nowMicros(), isRefresh: true) }
+                // Before the first encoder exists there is nothing to change: it will be built to the request.
+                guard var info = self.streamInfoSent, let encoder = self.stateLock.withLock({ self.encoder }) else { return }
+                if info.cursorInVideo == self.clientCursor || encoder.settings.chroma444 != self.request.prefer444 {
+                    // Chroma / cursor mode changed even if the size didn't: force a new encoder.
+                    self.discardEncoder()
+                    if let frame = self.lastFrame { self.submit(frame, captureMicros: Clock.nowMicros(), kind: .still) }
+                } else if info.fps != UInt8(clamping: config.fps) {
+                    // Same picture at a new frame rate: no new encoder, but the viewer should know.
+                    info.fps = UInt8(clamping: config.fps)
+                    self.streamInfoSent = info
+                    self.control.send(.streamInfo(info))
+                    self.setBitrateCeiling(stream: HostSession.bitrateCeiling(width: Int(info.width), height: Int(info.height), fps: config.fps))
                 }
             }
         }
     }
 
+    /// Session queue. The encoder cannot keep up with the frames it is being given: go down to the next
+    /// rate that divides the display's refresh evenly (120 → 60 → 40 → 30 on a 120 Hz display), so that
+    /// frames arrive evenly spaced instead of being skipped here and there.
+    private func lowerFrameRate() {
+        guard phase == .streaming else { return }
+        let refresh = capturer.geometry?.refreshRate ?? 60
+        let current = min(Double(stateLock.withLock { streamFPS }), refresh)
+        let divisor = max(1, Int((refresh / max(current, 1)).rounded())) + 1
+        let next = Int((refresh / Double(divisor)).rounded())
+        guard next >= 24 else { return }
+        fpsCap = next
+        fpsCapViewport = Int(request.viewportWidth) * Int(request.viewportHeight)
+        // Something else may just have been using the encoder (a video call, an export): try the full rate
+        // again later — a few times, less and less often, then accept that this is what the hardware does.
+        let now = Clock.now()
+        fpsRetryInterval = now - fpsRestoredAt < 20 ? min(fpsRetryInterval * 3, 900) : 60
+        fpsRetryAt = fpsRetriesLeft > 0 ? now + fpsRetryInterval : nil
+        Log.info("encoder can't sustain \(Int(current)) fps at this size: streaming at \(next) fps")
+        reconfigureCapture()
+    }
+
+    /// Session queue, from the status timer.
+    private func retryFullFrameRateIfDue(now: Double) {
+        guard fpsCap != nil, let at = fpsRetryAt, now >= at else { return }
+        fpsCap = nil
+        fpsRetryAt = nil
+        fpsRetriesLeft -= 1
+        fpsRestoredAt = now
+        Log.info("trying the full frame rate again")
+        reconfigureCapture()
+    }
+
+    /// Tear the encoder down. Never while holding `stateLock`: invalidating waits for the encoder's output
+    /// callback to finish, and that callback takes the lock.
+    private func discardEncoder() {
+        let old: VideoEncoder? = stateLock.withLock {
+            let e = encoder
+            encoder = nil
+            return e
+        }
+        old?.invalidate()
+    }
+
     /// Runs on captureQueue.
-    private func submit(_ buffer: CVPixelBuffer, captureMicros: UInt64, isRefresh: Bool) {
+    private func submit(_ buffer: CVPixelBuffer, captureMicros: UInt64, kind: FrameKind) {
         guard phase == .streaming, let transport else { return }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
-        if !isRefresh {
+        let now = Clock.now()
+        if kind == .captured {
+            // If the frame before this one is still waiting for the encoder, it never will go in: it is lost.
+            governorTick(now: now, lost: stateLock.withLock { skippedNewest })
             lastFrame = buffer
-            refreshesLeft = 2
+            lastFrameMicros = captureMicros
+            lastMotion = now
+            stillsLeft = HostSession.maxStills
         }
 
         var current: VideoEncoder? = stateLock.withLock { encoder }
         if current == nil || current!.settings.width != width || current!.settings.height != height {
             current?.invalidate()
-            let fps = Int(min(max(request.maxFPS, 15), 120))
-            let settings = EncoderSettings(width: width, height: height, fps: fps, bitrate: bitrate.current, codec: .hevc, chroma444: request.prefer444)
+            let fps = stateLock.withLock { streamFPS }
+            let ceiling = HostSession.bitrateCeiling(width: width, height: height, fps: fps)
+            let startBitrate: Int = stateLock.withLock {
+                streamMaxBitrate = ceiling
+                bitrate.setMaximum(min(viewerMaxBitrate, ceiling))
+                return bitrate.current
+            }
+            let settings = EncoderSettings(width: width, height: height, fps: fps, bitrate: startBitrate, codec: .hevc, chroma444: request.prefer444)
             guard let fresh = try? VideoEncoder(settings: settings) else {
                 Log.error("could not create encoder for \(width)x\(height)")
                 return
             }
+            // A re-encode this small means the encoder has nothing left to add: the picture is as sharp as it gets.
+            let settledBytes = width * height / 2300 + 300
             fresh.onEncoded = { [weak self, weak transport] frame in
                 guard let self else { return }
                 transport?.sendVideoFrame(frame.payload, keyframe: frame.keyframe)
-                self.stateLock.withLock {
+                let retry = self.stateLock.withLock { () -> Bool in
                     self.inFlight = max(0, self.inFlight - 1)
                     self.statFrames += 1
                     self.statBytes += frame.payload.count
                     self.statEncode.add(frame.encodeMillis)
+                    if frame.still {
+                        self.settledStills = frame.payload.count <= settledBytes ? self.settledStills + 1 : 0
+                    } else {
+                        self.governorEncodeTotal += frame.encodeMillis
+                        self.governorEncodeCount += 1
+                    }
+                    return self.skippedNewest
                 }
+                if retry { self.captureQueue.async { self.retrySkipped() } }
+            }
+            fresh.onDropped = { [weak self] in
+                guard let self else { return }
+                let retry = self.stateLock.withLock { () -> Bool in
+                    self.inFlight = max(0, self.inFlight - 1)
+                    return self.skippedNewest
+                }
+                if retry { self.captureQueue.async { self.retrySkipped() } }
             }
             stateLock.withLock {
                 encoder = fresh
                 inFlight = 0
+                settledStills = 0
             }
             current = fresh
             let display = capturer.geometry?.bounds.size ?? CGSize(width: width, height: height)
@@ -356,43 +511,91 @@ final class HostSession {
                                   fps: UInt8(clamping: fps), codec: .hevc, chroma444: fresh.chroma444, cursorInVideo: !clientCursor)
             streamInfoSent = info
             control.send(.streamInfo(info))
-            Log.info("encoder \(width)x\(height) 4:4:4=\(fresh.chroma444) bitrate=\(bitrate.current / 1000) kbps")
+            Log.info("encoder \(width)x\(height) @\(fps) 4:4:4=\(fresh.chroma444) bitrate=\(startBitrate / 1000) kbps (up to \(min(stateLock.withLock { viewerMaxBitrate }, ceiling) / 1000))")
         }
         guard let encoder = current else { return }
 
-        // If the encoder is behind, skip this frame rather than queueing latency. The idle
-        // refresh picks the newest frame up as soon as there is room.
+        // If the encoder is falling behind, skip this frame rather than queueing latency. The newest skipped
+        // frame goes in as soon as there is room (see retrySkipped).
         let busy = stateLock.withLock { () -> Bool in
-            if inFlight >= 2 { return true }
+            if inFlight >= HostSession.maxInFlight {
+                if kind != .still { skippedNewest = true }
+                return true
+            }
             inFlight += 1
+            if kind != .still {
+                skippedNewest = false
+                settledStills = 0
+            }
+            wantKeyframeNow = false // a requested keyframe rides on whatever is encoded next
             return false
         }
-        if busy {
-            refreshesLeft = max(refreshesLeft, 1)
-            return
-        }
-        lastSubmit = Clock.now()
-        if !encoder.encode(buffer, captureTimeMicros: captureMicros) {
+        if busy { return }
+        lastSubmit = now
+        if !encoder.encode(buffer, captureTimeMicros: captureMicros, still: kind == .still) {
             stateLock.withLock { inFlight = max(0, inFlight - 1) }
+        }
+    }
+
+    /// Runs on captureQueue, when the encoder has finished a frame while the newest one was waiting.
+    private func retrySkipped() {
+        guard stateLock.withLock({ skippedNewest }), let frame = lastFrame else { return }
+        submit(frame, captureMicros: lastFrameMicros, kind: .retry)
+    }
+
+    /// Runs on captureQueue for every captured frame, to notice a frame rate the encoder can't sustain at
+    /// this picture size. Two signs: frames being lost second after second (the odd one is harmless), and
+    /// frames spending well over a frame interval inside the encoder, which means they are queueing in it.
+    private func governorTick(now: Double, lost: Bool) {
+        if governorWindowStart == 0 { governorWindowStart = now }
+        governorFrames += 1
+        if lost { governorLost += 1 }
+        let elapsed = now - governorWindowStart
+        guard elapsed >= 1 else { return }
+        let (encodeTotal, encodeCount): (Double, Int) = stateLock.withLock {
+            defer {
+                governorEncodeTotal = 0
+                governorEncodeCount = 0
+            }
+            return (governorEncodeTotal, governorEncodeCount)
+        }
+        let interval = elapsed / Double(governorFrames) * 1000
+        let slow = governorFrames >= 20 && encodeCount >= 20 && encodeTotal / Double(encodeCount) > interval * 1.6
+        governorSlowWindows = slow ? governorSlowWindows + 1 : 0
+        governorLostHistory.append(governorLost)
+        if governorLostHistory.count > 10 { governorLostHistory.removeFirst() }
+        governorWindowStart = now
+        governorFrames = 0
+        governorLost = 0
+
+        let persistent = governorLostHistory.count >= 2 && governorLostHistory.suffix(2).allSatisfy { $0 >= 2 }
+        let chronic = governorLostHistory.reduce(0, +) >= 6 && governorLostHistory.filter { $0 > 0 }.count >= 4
+        if persistent || chronic || governorSlowWindows >= 2 {
+            governorLostHistory.removeAll()
+            governorSlowWindows = 0
+            queue.async { [weak self] in self?.lowerFrameRate() }
         }
     }
 
     /// Runs on captureQueue.
     private func idleTick() {
         guard phase == .streaming, let frame = lastFrame else { return }
-        let keyNow = stateLock.withLock { () -> Bool in
-            let k = wantKeyframeNow
-            wantKeyframeNow = false
-            return k
-        }
-        let idleFor = Clock.now() - lastSubmit
-        if keyNow, idleFor > 0.03 {
+        let (keyNow, encoderIdle, settled) = stateLock.withLock { (wantKeyframeNow, inFlight == 0, settledStills) }
+        let now = Clock.now()
+        if keyNow {
             // A keyframe was requested while the screen is static: nothing else would carry it.
-            submit(frame, captureMicros: Clock.nowMicros(), isRefresh: true)
-        } else if refreshesLeft > 0, idleFor > 0.12 {
-            refreshesLeft -= 1
-            submit(frame, captureMicros: Clock.nowMicros(), isRefresh: true)
+            if now - lastSubmit > 0.03 { submit(frame, captureMicros: Clock.nowMicros(), kind: .still) }
+            return
         }
+        // The screen has stopped changing: encode the same picture again, one at a time, until the encoder
+        // has nothing left to add. This is what brings text from "motion" quality to pin sharp.
+        guard stillsLeft > 0, encoderIdle, now - lastMotion > 0.1 else { return }
+        if settled >= 2 {
+            stillsLeft = 0
+            return
+        }
+        stillsLeft -= 1
+        submit(frame, captureMicros: Clock.nowMicros(), kind: .still)
     }
 
     private func forceKeyframe() {
@@ -468,10 +671,11 @@ final class HostSession {
         let received = Double(r.packetsReceived &- last.packetsReceived)
         let lost = Double(r.packetsLost &- last.packetsLost)
         let loss = received + lost > 20 ? lost / (received + lost) : 0
-        if let newRate = bitrate.update(lossFraction: loss, excessDelayMs: Double(r.excessDelayMs), now: Clock.now()) {
-            stateLock.withLock { encoder }?.setBitrate(newRate)
+        let (newRate, encoder): (Int?, VideoEncoder?) = stateLock.withLock {
+            _stats.rttMs = Double(r.rttMs)
+            return (bitrate.update(lossFraction: loss, excessDelayMs: Double(r.excessDelayMs), now: Clock.now()), self.encoder)
         }
-        stateLock.withLock { _stats.rttMs = Double(r.rttMs) }
+        if let newRate { encoder?.setBitrate(newRate) }
     }
 
     private func statusTick() {
@@ -481,6 +685,7 @@ final class HostSession {
             return
         }
         let now = Clock.now()
+        retryFullFrameRateIfDue(now: now)
         stateLock.withLock {
             let dt = now - statWindowStart
             if dt >= 1 {
@@ -533,10 +738,7 @@ final class HostSession {
             let capturer = capturer
             Task { await capturer.stop() }
             captureQueue.async { [self] in
-                stateLock.withLock {
-                    encoder?.invalidate()
-                    encoder = nil
-                }
+                discardEncoder()
                 lastFrame = nil
             }
             cameraQueue.async { [self] in

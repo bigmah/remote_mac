@@ -24,6 +24,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         var bounds: CGRect
         var streamWidth: Int
         var streamHeight: Int
+        /// How often the display refreshes (Hz): the most frames per second there can be to capture.
+        var refreshRate: Double
     }
 
     /// (pixel buffer, capture time in `Clock` microseconds). Called on the capture queue.
@@ -58,10 +60,16 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try await stream.startCapture()
         self.stream = stream
         self.config = config
-        let g = Geometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID),
-                         streamWidth: streamConfig.width, streamHeight: streamConfig.height)
+        let g = makeGeometry(display, streamConfig)
         geometry = g
         return g
+    }
+
+    private func makeGeometry(_ display: SCDisplay, _ streamConfig: SCStreamConfiguration) -> Geometry {
+        let reported = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate ?? 0
+        return Geometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID),
+                        streamWidth: streamConfig.width, streamHeight: streamConfig.height,
+                        refreshRate: reported > 1 ? reported : 60) // some panels report 0: they run at 60
     }
 
     /// Change resolution / frame rate / cursor visibility without tearing the stream down.
@@ -76,8 +84,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         try await stream.updateConfiguration(streamConfig)
         self.config = config
-        let g = Geometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID),
-                         streamWidth: streamConfig.width, streamHeight: streamConfig.height)
+        let g = makeGeometry(display, streamConfig)
         geometry = g
         return g
     }
@@ -104,8 +111,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         c.colorSpaceName = CGColorSpace.sRGB
         c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         c.showsCursor = config.showCursor
-        // A few surfaces of headroom: we hold one for idle refresh and the encoder holds one in flight.
-        c.queueDepth = 5
+        // Surfaces of headroom: we hold one to re-encode while the screen is still, and the encoder works on
+        // up to two at once (it is pipelined). Running out would stall the capture.
+        c.queueDepth = 6
         c.capturesAudio = true
         c.sampleRate = Int(AudioWire.sampleRate)
         c.channelCount = 2

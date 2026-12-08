@@ -71,40 +71,73 @@ the speaker on the default output. With camera and microphone set to **Automatic
 viewer's camera and microphone switch on only while an app on the host is actually using them.
 
 Toolbar and menu options: camera / microphone on, off or automatic and which camera; picture quality
-(Fastest 1080p · Balanced 1440p · Sharpest, pixel for pixel); 30 / 60 / 120 fps; 4:4:4 colour for crisper
+(Sharpest, pixel for pixel — the default · Balanced 1440p · Fastest 1080p); frame rate (Automatic — the
+refresh rate of the viewer's display, up to 120 fps — or 30 / 60 / 120); 4:4:4 colour for crisper
 coloured text; smooth motion; view only; statistics overlay; whether ⌘Tab, ⌘Space and friends go to the
 host (needs Accessibility on the viewer).
 
 ## How it stays smooth
 
+* By default the host's screen is sent pixel for pixel — scaled down only when the viewer's window has
+  fewer pixels — at the refresh rate of the viewer's display, up to 120 fps. The viewer places the picture
+  on whole pixels, so a stream that matches the window is never resampled.
 * ScreenCaptureKit delivers frames only when the screen changes, already scaled on the GPU to the size of
   the viewer's window.
-* Hardware HEVC with no frame reordering; a new keyframe only when the viewer asks for one.
+* Hardware HEVC with no frame reordering; a new keyframe only when the viewer asks for one. The encoder is
+  deliberately not run in VideoToolbox's "real time" mode: on Apple silicon that mode stops encoding flat
+  out a few seconds into a session and takes twice as long per frame from then on.
+* At most two frames are inside the encoder at a time. A frame that has to wait is replaced by a newer one
+  instead of queueing, and goes in the moment there is room.
+* If the encoder cannot keep up with the frame rate at the picture's size, the host steps down to the next
+  rate that divides the display's refresh evenly (120 → 60 → 40 → 30), so frames stay evenly spaced
+  instead of being dropped here and there, and tries the full rate again later.
+* When the screen stops changing, the host keeps re-encoding the last picture until the encoder has
+  nothing left to add: text goes from motion quality to pin sharp within a second. These frames are
+  marked, so the viewer shows them at once and does not mistake them for motion.
 * Video and audio travel over UDP with selective retransmission, pacing and a bitrate that follows the
-  network. Input, cursor shape and clipboard use a separate TCP channel. Everything is encrypted
-  (AES-GCM, keys derived from the access key).
+  network. It starts at 20 Mbps and climbs within seconds to what the picture can use — about 0.2 bits
+  per pixel per frame, e.g. 69 Mbps for 2558×1654 at 120 fps, never more than the viewer's limit of
+  120 Mbps — backs off at the first sign of loss or queueing, then waits just below the rate that caused it
+  before probing past it again. A still screen uses a small fraction of that.
+* Input, cursor shape and clipboard use a separate TCP channel. Everything is encrypted (AES-GCM, keys
+  derived from the access key).
 * The pointer is drawn by the viewer, so it moves with no network delay.
 * *Smooth motion* shows each frame at its capture time plus a small constant measured from the network's
   actual jitter, so motion keeps the host's exact cadence. Isolated updates — a keystroke echo — skip it.
 * Sound uses 5 ms packets and a small adaptive buffer. Echo cancellation runs on the viewer while its
   microphone is live.
 
-Measured on one MacBook Pro streaming to itself at 2558×1654: 60.0 fps with 16.7 ms between frames
-(120 fps: 8.4 ms), 11–15 ms from capture to screen. Over Wi-Fi expect that plus the network's latency.
+Measured on one MacBook Pro (M4 Pro, 120 Hz display) streaming to itself, capture to screen:
+
+| Picture | Frame rate | Between frames (p95) | Latency (median) |
+| --- | --- | --- | --- |
+| 2558×1654 | 119.9 fps | 8.3 ms | 12 ms |
+| 3104×2006 | 117.8 fps | 8.3 ms | 15 ms |
+| 3202×2070 | 119.9 fps | 8.3 ms | 16 ms |
+| 2558×1654, 60 fps chosen | 60.1 fps | 16.7 ms | 10 ms |
+
+Over Wi-Fi expect that plus the network's latency. The hardware encoder sets the limit: it needs about
+5 ms for a 2560×1440 frame and 10 ms for 3456×2234, and tops out near 110 frames a second at that size,
+so a 16-inch MacBook Pro's whole screen at native resolution streams at 60 fps and anything a little
+smaller at 120.
 
 ## Tests
 
-    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, playout (51 tests)
+    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, playout (54 tests)
     scripts/selftest.sh 10                     # real capture → encode → UDP → decode → display, in one process
     scripts/test-driver.sh                     # loads the audio driver in a harness (ASan/UBSan) and exercises it
 
 `selftest.sh` needs Screen Recording permission for whatever launches it (your terminal). Extra checks via
-environment: `REMOTEMAC_FPS=120`, `REMOTEMAC_QUALITY=fast|balanced|sharp`, `REMOTEMAC_444=1`,
+environment: `REMOTEMAC_FPS=60`, `REMOTEMAC_QUALITY=fast|balanced|sharp`, `REMOTEMAC_444=1`,
+`REMOTEMAC_WINDOW=1700x1060` (viewer window size in points; `full` for the whole screen),
 `REMOTEMAC_SMOOTH=0`, `REMOTEMAC_TEST_INPUT=1` (moves the pointer briefly and taps F19; needs
 Accessibility), `REMOTEMAC_TEST_MIC=1` (sends the microphone through the uplink), `REMOTEMAC_LOG=1`.
 
-`swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 5 --loss 0.02 --udp` (in
-`Packages/RemoteMacKit`) benchmarks the pipeline headlessly with synthetic content and packet loss.
+`swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 10 --loss 0.02 --udp` (in
+`Packages/RemoteMacKit`) benchmarks the pipeline headlessly with synthetic content and packet loss, and
+reports encode, network and decode time separately. Run it for ten seconds or more: it also compares
+encode time early and late in the run, which is how an encoder that slows down mid-session shows up.
+`--no-decode` leaves the decoder out, as on a host whose viewer is another Mac.
 
 ## Command line
 

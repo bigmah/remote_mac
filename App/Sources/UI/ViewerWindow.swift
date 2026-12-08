@@ -77,6 +77,7 @@ struct ViewerRootView: View {
                         ForEach(StreamQuality.allCases) { Text($0.label).tag($0) }
                     }
                     Picker("Frame Rate", selection: $model.viewerSettings.maxFPS) {
+                        Text("Automatic").tag(ViewerSettings.automaticFPS)
                         Text("30 fps").tag(30)
                         Text("60 fps").tag(60)
                         Text("120 fps").tag(120)

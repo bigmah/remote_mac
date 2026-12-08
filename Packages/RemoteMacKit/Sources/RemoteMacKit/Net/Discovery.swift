@@ -47,13 +47,23 @@ public final class HostBrowser {
 }
 
 /// Turns receiver feedback into an encoder bitrate. Backs off quickly when the path shows
-/// loss or queueing delay (latency is what the user feels), and probes upward slowly.
+/// loss or queueing delay (latency is what the user feels).
+///
+/// Going back up, it climbs fast while it is well below any rate that has caused trouble — a clean
+/// path reaches its ceiling within seconds — but once it nears the rate at which the path last
+/// choked it waits and then creeps, because every probe past the limit is a visible hitch.
 public struct BitrateController {
     public private(set) var current: Int
     public var minimum: Int
     public var maximum: Int
+    /// After congestion, how long to sit just below the rate that caused it before probing past it.
+    public var holdBelowKnee: Double = 10
+    /// Trouble older than this says nothing about the path as it is now.
+    public var kneeMemory: Double = 40
     private var lastDecrease = -Double.infinity
     private var lastIncrease = -Double.infinity
+    /// The rate at which the path last showed congestion.
+    private var knee: Int?
 
     public init(start: Int, minimum: Int, maximum: Int) {
         self.minimum = minimum
@@ -73,13 +83,21 @@ public struct BitrateController {
         let clear = lossFraction < 0.005 && excessDelayMs < 12
         if congested {
             if now - lastDecrease > 0.6 {
+                knee = current
                 let factor = (lossFraction > 0.10 || excessDelayMs > 120) ? 0.6 : 0.8
                 current = max(minimum, Int(Double(current) * factor))
                 lastDecrease = now
             }
         } else if clear, now - lastDecrease > 2.0, now - lastIncrease > 0.5 {
-            current = min(maximum, Int(Double(current) * 1.06) + 100_000)
-            lastIncrease = now
+            let sinceTrouble = now - lastDecrease
+            let nearKnee = sinceTrouble < kneeMemory && knee.map { Double(current) >= Double($0) * 0.85 } == true
+            if !nearKnee {
+                current = min(maximum, Int(Double(current) * 1.15) + 250_000)
+                lastIncrease = now
+            } else if sinceTrouble > holdBelowKnee {
+                current = min(maximum, Int(Double(current) * 1.02) + 50_000)
+                lastIncrease = now
+            }
         }
         return current == before ? nil : current
     }

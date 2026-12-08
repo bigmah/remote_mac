@@ -217,6 +217,46 @@ final class VideoCodecTests: XCTestCase {
         XCTAssertTrue(full.contains(format) || compressed444, "decoded format \(format) is chroma-subsampled")
     }
 
+    func testStillFramesAreMarkedAllTheWayThroughAndRepeatedTimestampsAreAccepted() throws {
+        let encoder = try VideoEncoder(settings: EncoderSettings(width: 640, height: 360, fps: 60, bitrate: 2_000_000))
+        let decoder = VideoDecoder()
+        let lock = NSLock()
+        var encoded: [EncodedFrame] = []
+        var decoded: [DecodedFrame] = []
+        let done = expectation(description: "decoded")
+        done.expectedFulfillmentCount = 8
+        decoder.onDecoded = { f in
+            lock.lock(); decoded.append(f); lock.unlock()
+            done.fulfill()
+        }
+        decoder.onFailure = { XCTFail("decoder failure") }
+        encoder.onDropped = { XCTFail("encoder dropped a frame") }
+        let decodeQueue = DispatchQueue(label: "t.decode")
+        encoder.onEncoded = { f in
+            lock.lock(); encoded.append(f); lock.unlock()
+            decodeQueue.async { decoder.decode(f.payload) }
+        }
+        // What the host does: a captured frame, the same frame again because the encoder was busy (same
+        // capture time, which the encoder must not reject as going backwards), then re-encodes of the
+        // picture while nothing moves.
+        let picture = makeBuffer(640, 360, seed: 3)
+        let times: [UInt64] = [7_000_000, 7_000_000, 7_100_000, 7_130_000, 7_160_000, 7_190_000, 7_220_000, 7_250_000]
+        for (i, time) in times.enumerated() {
+            XCTAssertTrue(encoder.encode(picture, captureTimeMicros: time, still: i >= 2))
+            usleep(8_000)
+        }
+        wait(for: [done], timeout: 10)
+        lock.lock()
+        defer { lock.unlock() }
+        let expected = times.indices.map { $0 >= 2 }
+        XCTAssertEqual(encoded.map(\.still), expected)
+        XCTAssertEqual(encoded.map { VideoFrameInfo.isStill($0.payload) }, expected)
+        XCTAssertEqual(decoded.map(\.still), expected)
+        XCTAssertEqual(decoded.map(\.captureTimeMicros), times, "the header carries the true capture time")
+        XCTAssertEqual(encoded.filter(\.keyframe).count, 1)
+        XCTAssertFalse(VideoFrameInfo.isStill(Data()))
+    }
+
     func testDecoderReportsFailureForDeltaBeforeKeyframeAndGarbage() throws {
         let encoder = try VideoEncoder(settings: EncoderSettings(width: 640, height: 360, fps: 60, bitrate: 2_000_000))
         var payloads: [EncodedFrame] = []
@@ -245,26 +285,72 @@ final class VideoCodecTests: XCTestCase {
         wait(for: [ok], timeout: 5)
     }
 
-    func testBitrateControllerBacksOffFastAndRecoversSlowly() {
+    func testBitrateControllerBacksOffFastAndProbesGentlyPastTheRateThatHurt() {
         var c = BitrateController(start: 30_000_000, minimum: 2_000_000, maximum: 40_000_000)
         XCTAssertNil(c.update(lossFraction: 0.01, excessDelayMs: 20, now: 0), "neither congested nor clear: hold")
         XCTAssertEqual(c.update(lossFraction: 0.06, excessDelayMs: 0, now: 1), 24_000_000)
         XCTAssertNil(c.update(lossFraction: 0.06, excessDelayMs: 0, now: 1.2), "one cut per reaction time")
         XCTAssertEqual(c.update(lossFraction: 0, excessDelayMs: 200, now: 2), 14_400_000, "heavy queueing cuts harder")
         XCTAssertNil(c.update(lossFraction: 0, excessDelayMs: 0, now: 3), "wait before probing up again")
+        // The path last showed trouble at 24 Mbps. Once clear: quickly back to just under that, a pause
+        // there, then small steps past it.
+        let knee = 24_000_000.0
+        var steps: [(time: Double, from: Int, to: Int)] = []
         var t = 4.5
         var last = c.current
         while c.current < 40_000_000, t < 200 {
             if let n = c.update(lossFraction: 0, excessDelayMs: 1, now: t) {
                 XCTAssertGreaterThan(n, last)
-                XCTAssertLessThan(Double(n), Double(last) * 1.07 + 100_001)
+                steps.append((t, last, n))
                 last = n
             }
             t += 0.2
         }
         XCTAssertEqual(c.current, 40_000_000)
+        for step in steps {
+            if Double(step.from) < knee * 0.85 {
+                XCTAssertLessThan(Double(step.to), Double(step.from) * 1.15 + 250_001)
+            } else {
+                XCTAssertGreaterThan(step.time, 12, "sits below the rate that hurt for a while before trying it again")
+                XCTAssertLessThan(Double(step.to), Double(step.from) * 1.02 + 50_001, "and then only creeps past it")
+            }
+        }
+        let backNearKnee = try! XCTUnwrap(steps.first { Double($0.to) >= knee * 0.85 })
+        XCTAssertLessThan(backNearKnee.time, 7, "most of the lost rate is back within seconds")
+        XCTAssertGreaterThan(steps.filter { Double($0.from) >= knee * 0.85 }.count, 10)
         for i in 0..<100 { _ = c.update(lossFraction: 0.5, excessDelayMs: 500, now: 300 + Double(i)) }
         XCTAssertEqual(c.current, 2_000_000)
+    }
+
+    func testBitrateControllerRampsQuicklyOnAClearPathAndForgetsOldTrouble() {
+        // A new session on a good link: from the cautious start to a 100 Mbps ceiling in a few seconds.
+        var c = BitrateController(start: 20_000_000, minimum: 2_000_000, maximum: 100_000_000)
+        var t = 0.0
+        while c.current < 100_000_000, t < 60 {
+            _ = c.update(lossFraction: 0, excessDelayMs: 2, now: t)
+            t += 0.26
+        }
+        XCTAssertLessThan(t, 8)
+        // One bad moment…
+        XCTAssertEqual(c.update(lossFraction: 0.05, excessDelayMs: 0, now: 100), 80_000_000)
+        // …holds it near 100 Mbps for a while, but a minute later it says nothing about the path any more.
+        XCTAssertNil(c.update(lossFraction: 0, excessDelayMs: 2, now: 101), "too soon after the cut")
+        t = 170
+        var increases: [Double] = []
+        var last = c.current
+        while c.current < 100_000_000, t < 200 {
+            if let n = c.update(lossFraction: 0, excessDelayMs: 2, now: t) {
+                increases.append(Double(n) / Double(last))
+                last = n
+            }
+            t += 0.26
+        }
+        XCTAssertEqual(c.current, 100_000_000)
+        XCTAssertLessThan(t, 172, "old trouble is forgotten: full-size steps again")
+        XCTAssertGreaterThan(try! XCTUnwrap(increases.first), 1.1)
+        // A lower ceiling (smaller picture, viewer setting) takes effect at once.
+        c.setMaximum(30_000_000)
+        XCTAssertEqual(c.current, 30_000_000)
     }
 
     func testDelayEstimatorMeasuresQueueingAboveBaseline() {
@@ -389,6 +475,38 @@ final class PlayoutSchedulerTests: XCTestCase {
             t += 1.0 / 60
         }
         XCTAssertLessThan(worst, 0.005, "motion should only be delayed by its own jitter")
+    }
+
+    func testStillFramesAreShownAtOnceAndTeachNothing() {
+        var s = PlayoutScheduler()
+        for i in 0..<240 {
+            let capture = Double(i) / 60
+            _ = s.schedule(capture: capture, arrival: capture + 0.008 + noise(i) * 0.006)
+        }
+        let delay = s.currentDelay
+        XCTAssertGreaterThan(delay, 0.003)
+        // The picture stops moving and the host re-encodes it to sharpen it: 30 ms apart, like motion at
+        // 33 fps, and slow to arrive — but each is shown the moment it is ready.
+        var t = 4.2
+        for k in 0..<25 {
+            let arrival = t + 0.030 + noise(k) * 0.02
+            XCTAssertEqual(s.schedule(capture: t, arrival: arrival, still: true), arrival, accuracy: 1e-9)
+            t += 0.030
+        }
+        XCTAssertEqual(s.currentDelay, delay, accuracy: 1e-9, "re-encodes of a still say nothing about jitter in motion")
+        // The first real frame after them is an isolated update, not the continuation of a motion.
+        let arrival = t + 0.009
+        XCTAssertEqual(s.schedule(capture: t, arrival: arrival), arrival, accuracy: 1e-9)
+        // And when motion resumes it is paced as before.
+        var worst = 0.0
+        for i in 1..<120 {
+            let capture = t + Double(i) / 60
+            let ready = capture + 0.008 + noise(i) * 0.006
+            let shown = s.schedule(capture: capture, arrival: ready)
+            XCTAssertGreaterThanOrEqual(shown, ready)
+            worst = max(worst, shown - ready)
+        }
+        XCTAssertLessThan(worst, 0.012)
     }
 
     func testIsolatedUpdatesAreShownImmediately() {

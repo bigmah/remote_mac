@@ -28,7 +28,7 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         switch self {
         case .fast: return "Fastest (1080p)"
         case .balanced: return "Balanced (1440p)"
-        case .sharp: return "Sharpest (native)"
+        case .sharp: return "Sharpest (Pixel for Pixel)"
         }
     }
     var maxLongEdge: UInt16 {
@@ -41,9 +41,13 @@ enum StreamQuality: String, CaseIterable, Identifiable {
 }
 
 struct ViewerSettings {
-    var quality: StreamQuality = .balanced
-    var maxFPS: Int = 60
-    var maxBitrateMbps: Int = 40
+    /// Frame-rate choice meaning "as many as this display can show" (120 on a ProMotion display).
+    static let automaticFPS = 0
+
+    var quality: StreamQuality = .sharp
+    var maxFPS: Int = ViewerSettings.automaticFPS
+    /// Ceiling only: the host uses what the picture needs and the network allows.
+    var maxBitrateMbps: Int = 120
     var chroma444 = false
     var echoCancellation = true
     var cameraMode: DeviceMode = .auto
@@ -152,6 +156,8 @@ final class ViewerSession: ObservableObject, Identifiable {
     // Session queue state.
     private var live: ViewerSettings // copy of `settings` owned by the session queue
     private var viewport = CGSize(width: 1920, height: 1080)
+    private var displayFPS = 60 // what the screen showing the stream can refresh at
+    private var activity: NSObjectProtocol?
     private var lastSentRequest: VideoRequest?
     private var delay = DelayEstimator()
 
@@ -186,12 +192,14 @@ final class ViewerSession: ObservableObject, Identifiable {
 
     // MARK: Connect
 
-    /// `viewportPixels` is the size the stream will be shown at, so the host can match it from the first frame.
-    func connect(viewportPixels: CGSize) {
+    /// `viewportPixels` is the size the stream will be shown at and `displayFPS` how often that screen
+    /// refreshes, so the host can match both from the first frame.
+    func connect(viewportPixels: CGSize, displayFPS: Int) {
         guard state == .idle else { return }
         state = .connecting
         queue.async { [self] in
             viewport = viewportPixels
+            self.displayFPS = displayFPS
             let endpoint: NWEndpoint
             switch target {
             case let .bonjour(host): endpoint = host.endpoint
@@ -238,8 +246,10 @@ final class ViewerSession: ObservableObject, Identifiable {
     }
 
     private func currentRequest() -> VideoRequest {
-        VideoRequest(viewportWidth: UInt16(clamping: Int(viewport.width)), viewportHeight: UInt16(clamping: Int(viewport.height)),
-                     maxFPS: UInt8(clamping: live.maxFPS), maxBitrateKbps: UInt32(live.maxBitrateMbps * 1000),
+        // Automatic: every frame this screen can show, and none it can't.
+        let fps = live.maxFPS == ViewerSettings.automaticFPS ? min(max(displayFPS, 30), 120) : live.maxFPS
+        return VideoRequest(viewportWidth: UInt16(clamping: Int(viewport.width)), viewportHeight: UInt16(clamping: Int(viewport.height)),
+                     maxFPS: UInt8(clamping: fps), maxBitrateKbps: UInt32(live.maxBitrateMbps * 1000),
                      prefer444: live.chroma444, clientSideCursor: true, maxLongEdge: live.quality.maxLongEdge)
     }
 
@@ -359,6 +369,8 @@ final class ViewerSession: ObservableObject, Identifiable {
 
         DispatchQueue.main.async { [self] in
             state = .connected
+            // Timers and queues here pace what reaches the screen: no App Nap, no timer coalescing.
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "RemoteMac viewing \(hostName)")
             if settings.syncClipboard {
                 clipboard.start { [weak self] text in self?.control?.send(.clipboard(text)) }
             }
@@ -392,7 +404,7 @@ final class ViewerSession: ObservableObject, Identifiable {
         let now = Clock.now()
         var lead = 0.0
         if smoothPlayout {
-            lead = max(0, playout.schedule(capture: Double(frame.captureTimeMicros) / 1e6, arrival: now) - now)
+            lead = max(0, playout.schedule(capture: Double(frame.captureTimeMicros) / 1e6, arrival: now, still: frame.still) - now)
         }
         let immediate = lead < 0.0005
         // The layer reads timestamps against the host clock, so "now + lead" is a wall-clock appointment.
@@ -419,8 +431,9 @@ final class ViewerSession: ObservableObject, Identifiable {
         let latencyMs = Double(Int64(Clock.nowMicros()) + offset - Int64(frame.captureTimeMicros)) / 1000 + lead * 1000
         statsLock.withLock {
             frameCount += 1
-            if lastPresent > 0 { intervals.add((shown - lastPresent) * 1000) }
-            lastPresent = shown
+            // Spacing is about motion: a still picture being sharpened has no cadence to judge.
+            if lastPresent > 0, !frame.still { intervals.add((shown - lastPresent) * 1000) }
+            lastPresent = frame.still ? 0 : shown
             if latencyMs > -50, latencyMs < 5000 { latency.add(max(0, latencyMs)) }
             decodeTimes.add(frame.decodeMillis)
             pendingWidth = frame.width
@@ -436,11 +449,13 @@ final class ViewerSession: ObservableObject, Identifiable {
         control?.send(.input(event))
     }
 
-    /// The view tells us how many pixels it has; the host is asked to match (debounced by the view).
-    func updateViewport(pixels: CGSize) {
+    /// The view tells us how many pixels it has and how fast its screen refreshes; the host is asked to
+    /// match (debounced by the view).
+    func updateViewport(pixels: CGSize, displayFPS: Int) {
         queue.async { [self] in
             guard pixels.width >= 64, pixels.height >= 64 else { return }
             viewport = pixels
+            self.displayFPS = displayFPS
             sendRequestIfChanged()
         }
     }
@@ -650,6 +665,8 @@ final class ViewerSession: ObservableObject, Identifiable {
         }
         decoder.onDecoded = nil
         DispatchQueue.main.async { [self] in
+            if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            activity = nil
             clipboard.stop()
             cameraLive = false
             micLive = false

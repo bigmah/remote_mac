@@ -73,6 +73,7 @@ final class AppModel: ObservableObject {
     static let shared = AppModel()
 
     private static let savedKeyService = "com.remotemac.app.saved-hosts"
+    private static let pictureDefaultsVersion = 2
     private let defaults = UserDefaults.standard
 
     // MARK: Hosting
@@ -132,10 +133,17 @@ final class AppModel: ObservableObject {
         systemKeyMode = SystemKeyMode(rawValue: defaults.string(forKey: "systemKeyMode") ?? "") ?? .fullScreenOnly
         showStats = defaults.bool(forKey: "showStats")
 
+        // The picture defaults changed (native resolution, automatic frame rate, a higher bitrate ceiling).
+        // Earlier versions saved every setting whenever any one changed, so a stored value is as likely
+        // the old default as a choice: take the new defaults once.
+        if defaults.integer(forKey: "pictureDefaults") < AppModel.pictureDefaultsVersion {
+            for key in ["quality", "maxFPS", "maxBitrateMbps"] { defaults.removeObject(forKey: key) }
+            defaults.set(AppModel.pictureDefaultsVersion, forKey: "pictureDefaults")
+        }
         var v = ViewerSettings()
-        v.quality = StreamQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? .balanced
-        v.maxFPS = defaults.object(forKey: "maxFPS") as? Int ?? 60
-        v.maxBitrateMbps = defaults.object(forKey: "maxBitrateMbps") as? Int ?? 40
+        v.quality = StreamQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? v.quality
+        v.maxFPS = defaults.object(forKey: "maxFPS") as? Int ?? v.maxFPS
+        v.maxBitrateMbps = defaults.object(forKey: "maxBitrateMbps") as? Int ?? v.maxBitrateMbps
         v.chroma444 = defaults.bool(forKey: "chroma444")
         v.echoCancellation = defaults.object(forKey: "echoCancellation") as? Bool ?? true
         v.cameraMode = DeviceMode(rawValue: defaults.string(forKey: "cameraMode") ?? "") ?? .auto

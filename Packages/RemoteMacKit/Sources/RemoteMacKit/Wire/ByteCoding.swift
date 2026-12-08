@@ -53,6 +53,8 @@ public struct ByteReader {
     }
 
     public var remaining: Int { data.endIndex - pos }
+    /// How many bytes have been read so far.
+    public var offset: Int { pos - data.startIndex }
 
     public mutating func u8() throws -> UInt8 {
         guard remaining >= 1 else { throw Error.truncated }

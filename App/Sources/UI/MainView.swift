@@ -69,8 +69,9 @@ private struct ConnectPane: View {
                     ForEach(StreamQuality.allCases) { Text($0.label).tag($0) }
                 }
                 Picker("Frame rate", selection: $model.viewerSettings.maxFPS) {
-                    Text("60 fps").tag(60)
+                    Text("Automatic (up to 120 fps)").tag(ViewerSettings.automaticFPS)
                     Text("120 fps").tag(120)
+                    Text("60 fps").tag(60)
                     Text("30 fps").tag(30)
                 }
                 Toggle("Sharper coloured text (4:4:4)", isOn: $model.viewerSettings.chroma444)

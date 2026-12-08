@@ -26,6 +26,7 @@ final class RemoteDisplayView: NSView {
     private var resizeDebounce: DispatchWorkItem?
     private var cancellables: Set<AnyCancellable> = []
     private var streamAspect: CGFloat = 16.0 / 9.0
+    private var streamPixels = CGSize.zero
     private var didConnect = false
     private var modifierFlags: NSEvent.ModifierFlags = []
     private var systemKeyTap: SystemKeyTap?
@@ -41,6 +42,7 @@ final class RemoteDisplayView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
         layer?.addSublayer(session.displayLayer)
 
         session.onCursor = { [weak self] cursor in
@@ -58,6 +60,7 @@ final class RemoteDisplayView: NSView {
             let aspect = info.displayPointsWidth > 0 && info.displayPointsHeight > 0
                 ? CGFloat(info.displayPointsWidth) / CGFloat(info.displayPointsHeight)
                 : CGFloat(info.width) / CGFloat(info.height)
+            self.streamPixels = CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
             if abs(aspect - self.streamAspect) > 0.001 {
                 self.streamAspect = aspect
                 self.fitWindowToStream()
@@ -102,6 +105,16 @@ final class RemoteDisplayView: NSView {
             rect.size.height = (bounds.width / streamAspect).rounded()
             rect.origin.y = ((bounds.height - rect.height) / 2).rounded()
         }
+        // The host rounds the stream to even pixel counts, so it can come out a pixel or two off the space
+        // we have. Stretching a picture by a pixel resamples all of it and softens every glyph: show it
+        // pixel for pixel instead, centred on whole device pixels.
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let exact = CGSize(width: streamPixels.width / scale, height: streamPixels.height / scale)
+        if exact.width > 0, exact.height > 0, abs(exact.width - rect.width) * scale <= 4, abs(exact.height - rect.height) * scale <= 4 {
+            rect.origin.x += ((rect.width - exact.width) * scale / 2).rounded(.down) / scale
+            rect.origin.y += ((rect.height - exact.height) * scale / 2).rounded(.down) / scale
+            rect.size = exact
+        }
         guard rect != videoRect || session.displayLayer.frame != rect else { return }
         videoRect = rect
         CATransaction.begin()
@@ -117,18 +130,24 @@ final class RemoteDisplayView: NSView {
         return CGSize(width: bounds.width * scale, height: bounds.height * scale)
     }
 
+    /// How many frames per second the screen this window is on can show (120 on a ProMotion display).
+    private var displayFPS: Int {
+        let fps = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
+        return fps > 0 ? fps : 60
+    }
+
     private func scheduleViewportUpdate() {
         guard window != nil, bounds.width > 32, bounds.height > 32 else { return }
         if !didConnect {
             // First real size: connect now, so the host streams at the right resolution from frame one.
             didConnect = true
-            session.connect(viewportPixels: viewportPixels)
+            session.connect(viewportPixels: viewportPixels, displayFPS: displayFPS)
             return
         }
         resizeDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.session.updateViewport(pixels: self.viewportPixels)
+            self.session.updateViewport(pixels: self.viewportPixels, displayFPS: self.displayFPS)
         }
         resizeDebounce = work
         // While a live resize is in progress don't rebuild the remote encoder on every step.
@@ -186,14 +205,20 @@ final class RemoteDisplayView: NSView {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
             center.addObserver(self, selector: #selector(windowStateChanged), name: name, object: window)
         }
-        center.addObserver(self, selector: #selector(windowStateChanged), name: NSWindow.didChangeBackingPropertiesNotification, object: window)
+        // Moving to another screen can change both the pixel density and the refresh rate.
+        for name in [NSWindow.didChangeBackingPropertiesNotification, NSWindow.didChangeScreenNotification] {
+            center.addObserver(self, selector: #selector(windowStateChanged), name: name, object: window)
+        }
         scheduleViewportUpdate()
         updateSystemKeyTap()
     }
 
     @objc private func windowStateChanged(_ note: Notification) {
         if note.name == NSWindow.didResignKeyNotification { releaseModifiers() }
-        if note.name == NSWindow.didChangeBackingPropertiesNotification { scheduleViewportUpdate() }
+        if note.name == NSWindow.didChangeBackingPropertiesNotification || note.name == NSWindow.didChangeScreenNotification {
+            needsLayout = true // the pixel-exact placement depends on the backing scale
+            scheduleViewportUpdate()
+        }
         updateSystemKeyTap()
     }
 

@@ -4,7 +4,11 @@
 // transport (in-memory link with optional loss, or real UDP on loopback) and decoder, and
 // reports capture→decoded latency. Needs no screen-recording permission.
 //
-//   swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 5 --loss 0.02 --udp
+//   swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 10 --loss 0.02 --udp
+//
+// Run it for at least 10 seconds: an encoder that slows down a few seconds into a session (see the
+// real-time note in VideoCodec.swift) looks fine in a shorter run. `--no-decode` leaves the decoder out,
+// which is what the host's encoder sees when the viewer is another Mac (the two share hardware here).
 
 import CoreGraphics
 import CoreMedia
@@ -28,6 +32,7 @@ struct Options {
     var bitrate = 30_000_000
     var codec = VideoCodec.hevc
     var mode = "scroll"
+    var decode = true
 }
 
 func parseOptions() -> Options {
@@ -47,6 +52,7 @@ func parseOptions() -> Options {
         case "--444": o.chroma444 = true
         case "--h264": o.codec = .h264
         case "--mode": o.mode = it.next() ?? o.mode
+        case "--no-decode": o.decode = false
         default:
             print("unknown option \(a)")
             exit(2)
@@ -99,6 +105,11 @@ func convert(_ source: CVPixelBuffer, to format: OSType) -> CVPixelBuffer {
     var session: VTPixelTransferSession?
     VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &session)
     VTPixelTransferSessionTransferImage(session!, from: source, to: out!)
+    // Tagged the way ScreenCaptureKit tags its frames. The encoder is told the stream is BT.709; a frame
+    // that says anything else (or nothing) gets converted first, which costs milliseconds the app never pays.
+    CVBufferSetAttachment(out!, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(out!, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(out!, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
     return out!
 }
 
@@ -172,12 +183,23 @@ encoder.onEncoded = { frame in
     encodeMs.append(frame.encodeMillis)
     bytes += frame.payload.count
     if frame.keyframe { keyframes += 1 }
+    sentAt[frame.captureTimeMicros] = Clock.nowMicros()
     lock.unlock()
     host.sendVideoFrame(frame.payload, keyframe: frame.keyframe)
 }
-var arrival: [UInt64: UInt64] = [:]
+var sentAt: [UInt64: UInt64] = [:] // capture time → when the encoder handed the frame over
 viewer.onVideoFrame = { frame in
-    decoder.decode(frame.data)
+    let now = Clock.nowMicros()
+    if let capture = VideoFrameInfo.captureTimeMicros(of: frame.data) {
+        lock.lock()
+        if let sent = sentAt.removeValue(forKey: capture) { networkMs.append(Double(now - sent) / 1000) }
+        if !options.decode {
+            decoded += 1
+            totalLatency.append(Double(now - capture) / 1000)
+        }
+        lock.unlock()
+    }
+    if options.decode { decoder.decode(frame.data) }
 }
 viewer.onNeedKeyframe = {
     lock.lock()
@@ -231,8 +253,12 @@ let lat = Array(totalLatency.dropFirst(skip))
 print(String(format: "frames: submitted=%d decoded=%d (%.1f fps)  keyframes=%d  keyframe requests=%d  decode failures=%d",
              submitted, decoded, Double(decoded) / elapsed, keyframes, keyframeRequests, decodeFailures))
 print(String(format: "bitrate: %.1f Mbps", Double(bytes) * 8 / elapsed / 1e6))
-print(String(format: "capture→decoded latency ms: p50=%.1f p95=%.1f p99=%.1f max=%.1f", percentile(lat, 0.5), percentile(lat, 0.95), percentile(lat, 0.99), lat.max() ?? 0))
-print(String(format: "  encode ms: p50=%.1f p95=%.1f   decode ms: p50=%.1f p95=%.1f", percentile(encodeMs, 0.5), percentile(encodeMs, 0.95), percentile(decodeMs, 0.5), percentile(decodeMs, 0.95)))
+print(String(format: "capture→%@ latency ms: p50=%.1f p95=%.1f p99=%.1f max=%.1f", options.decode ? "decoded" : "received", percentile(lat, 0.5), percentile(lat, 0.95), percentile(lat, 0.99), lat.max() ?? 0))
+print(String(format: "  encode ms: p50=%.1f p95=%.1f   network ms: p50=%.1f p95=%.1f   decode ms: p50=%.1f p95=%.1f", percentile(encodeMs, 0.5), percentile(encodeMs, 0.95),
+             percentile(networkMs, 0.5), percentile(networkMs, 0.95), percentile(decodeMs, 0.5), percentile(decodeMs, 0.95)))
+// The encoder must be as quick late in a session as at its start.
+let tail = Array(encodeMs.suffix(max(1, encodeMs.count / 4))), head = Array(encodeMs.dropFirst(min(30, encodeMs.count / 10)).prefix(max(1, encodeMs.count / 4)))
+print(String(format: "  encode ms, first quarter vs last: p50 %.1f → %.1f", percentile(head, 0.5), percentile(tail, 0.5)))
 lock.unlock()
 let hs = host.stats, vs = viewer.stats
 print("transport: sent \(hs.bytesSent / 1024) KiB, retransmitted packets=\(hs.retransmittedPackets), receiver nacked=\(vs.receive.packetsNacked) " +

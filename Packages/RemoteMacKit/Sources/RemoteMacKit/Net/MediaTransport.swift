@@ -119,8 +119,8 @@ public final class MediaTransport {
     /// Raw datagram kinds this transport doesn't own (hello / helloAck) for session binding.
     public var onSessionPacket: ((UInt8, Data) -> Void)?
 
-    /// Packets per pacing slot when a frame is too big to send in one burst.
-    public var burstPackets = 48
+    /// Packets per 1 ms pacing slot when a frame is too big to send in one burst (64 ≈ 600 Mbit/s).
+    public var burstPackets = 64
     public var maxPayload = VideoPacketizer.defaultMaxPayload
 
     public init(link: DatagramLink, keys: SessionKeys, queue: DispatchQueue) {

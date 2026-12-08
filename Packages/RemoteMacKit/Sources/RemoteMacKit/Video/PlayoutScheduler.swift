@@ -7,8 +7,8 @@ import Foundation
 /// during continuous motion each frame is shown at `capture time + a constant`, where the constant
 /// is just large enough to cover the transit times actually being observed — typically a few
 /// milliseconds more than the fastest. The result is the sender's cadence reproduced exactly, like
-/// video playback. Late frames, and isolated updates such as the echo of a keystroke, are shown
-/// immediately.
+/// video playback. Late frames, isolated updates such as the echo of a keystroke, and re-encodes of a
+/// still picture are shown immediately.
 ///
 /// The two clocks do not need to be synchronised: only differences are used.
 public struct PlayoutScheduler {
@@ -57,8 +57,12 @@ public struct PlayoutScheduler {
     /// - Parameters:
     ///   - capture: when the frame was captured, on the sender's clock (seconds).
     ///   - arrival: when the frame became ready to show, on the local clock (seconds).
+    ///   - still: the sender marked the frame as a re-encode of the picture already on screen.
     /// - Returns: the local time at which to show it (never earlier than `arrival`).
-    public mutating func schedule(capture: Double, arrival: Double) -> Double {
+    public mutating func schedule(capture: Double, arrival: Double, still: Bool = false) -> Double {
+        // A still picture being sharpened is not motion: there is no cadence to keep, and its timing says
+        // nothing about the next real frame (which is then an isolated update, shown at once).
+        if still { return present(arrival, at: arrival) }
         let transit = arrival - capture
         let isolated = arrival - lastArrival > burstGap
         lastArrival = arrival

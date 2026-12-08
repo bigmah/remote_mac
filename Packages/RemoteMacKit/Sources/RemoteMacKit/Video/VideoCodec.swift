@@ -25,6 +25,8 @@ public struct EncodedFrame {
     /// Self-describing payload (see `FrameHeader`), ready for `MediaTransport.sendVideoFrame`.
     public let payload: Data
     public let keyframe: Bool
+    /// A re-encode of a picture that was already sent (see `VideoEncoder.encode(_:captureTimeMicros:still:)`).
+    public let still: Bool
     public let captureTimeMicros: UInt64
     public let encodeMillis: Double
 }
@@ -37,6 +39,8 @@ struct FrameHeader {
     static let flagKeyframe: UInt8 = 1
     static let flagHEVC: UInt8 = 2
     static let flag444: UInt8 = 4
+    /// The same picture as the frame before, encoded again to sharpen it: not part of any motion.
+    static let flagStill: UInt8 = 8
 
     var keyframe: Bool
     var codec: VideoCodec
@@ -55,6 +59,12 @@ public enum VideoFrameInfo {
         _ = try? r.u8()
         return try? r.u64()
     }
+
+    /// Whether the payload is a re-encode of a still picture rather than a newly captured frame.
+    public static func isStill(_ payload: Data) -> Bool {
+        guard let flags = payload.first else { return false }
+        return flags & FrameHeader.flagStill != 0
+    }
 }
 
 public enum VideoError: Error {
@@ -72,9 +82,13 @@ public final class VideoEncoder {
     private let lock = UnfairLock()
     private var pendingKeyframe = true
     private var invalidated = false
+    private var lastPTSMicros: UInt64 = 0
 
     /// Called on a VideoToolbox thread, in encode order.
     public var onEncoded: ((EncodedFrame) -> Void)?
+    /// A submitted frame produced no output (the encoder dropped it or failed). Called on a VideoToolbox
+    /// thread. Every accepted `encode` ends in exactly one of `onEncoded` / `onDropped`.
+    public var onDropped: (() -> Void)?
 
     public init(settings: EncoderSettings) throws {
         self.settings = settings
@@ -114,22 +128,31 @@ public final class VideoEncoder {
             _ = set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
             _ = set(kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC)
         }
+        // "Real time" sounds right for a live stream, but on Apple silicon it is the wrong thing to say.
+        // With it, once a session is three seconds' worth of frames old (3 × ExpectedFrameRate), the hardware
+        // encoder stops finishing frames as fast as it can and spreads each one over a frame interval or
+        // more — for the rest of the session. Measured on an M4 Pro at 3104×2006: 8 ms per frame becomes
+        // 17 ms at 60 fps and 22 ms at 120 fps. Without it every frame is encoded flat out, and rate control
+        // (frame sizes, adherence to the target) is unchanged. Speed is asked for explicitly below.
+        #if arch(arm64)
+        _ = set(kVTCompressionPropertyKey_RealTime, false)
+        #else
         _ = set(kVTCompressionPropertyKey_RealTime, true)
+        #endif
         _ = set(kVTCompressionPropertyKey_AllowFrameReordering, false)
         _ = set(kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
         _ = set(kVTCompressionPropertyKey_AllowOpenGOP, false)
         // Keyframes are large and add latency; only send them when the receiver asks.
         _ = set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 1_000_000)
         _ = set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 0)
-        // The hardware encoder only works as fast as it is told it has to. Told to expect 60 fps it takes
-        // its time on some frames (measured at 1440p: encode p95 14.5 ms); told 120 it is consistently
-        // quick (p95 8.3 ms) at the same bitrate — rate control follows the real timestamps, not this hint.
-        // Faster, steadier encodes are what keep frame spacing even on the viewer.
+        // Where the real-time hint is still given (above), a high expected rate puts off the slow-down it
+        // brings, and a high real-time ceiling favours per-frame speed. Rate control follows the real
+        // timestamps, not these hints.
         _ = set(kVTCompressionPropertyKey_ExpectedFrameRate, max(120, settings.fps))
-        // Same idea: a high real-time ceiling favours per-frame speed (4K: ~13 ms instead of ~16 ms).
         if #available(macOS 15.0, *) {
             _ = set(kVTCompressionPropertyKey_MaximumRealTimeFrameRate, max(120, settings.fps))
         }
+        // The single biggest lever on encode time (8 ms instead of 14 ms at 3104×2006).
         _ = set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
         _ = set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
         _ = set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
@@ -161,16 +184,22 @@ public final class VideoEncoder {
     }
 
     /// Submit a frame. Returns false if the encoder rejected it.
+    ///
+    /// `still` marks a picture that has been submitted before and is only being encoded again so that it
+    /// sharpens up; the receiver shows such frames at once and keeps them out of its motion timing.
     @discardableResult
-    public func encode(_ pixelBuffer: CVPixelBuffer, captureTimeMicros: UInt64) -> Bool {
-        let (session, key): (VTCompressionSession?, Bool) = lock.withLock {
+    public func encode(_ pixelBuffer: CVPixelBuffer, captureTimeMicros: UInt64, still: Bool = false) -> Bool {
+        let (session, key, ptsMicros): (VTCompressionSession?, Bool, UInt64) = lock.withLock {
             let k = pendingKeyframe
             pendingKeyframe = false
-            return (invalidated ? nil : self.session, k)
+            // Rate control reads frame durations off the timestamps, so they must only ever go forwards
+            // (a re-encode stamped "now" can be followed by a captured frame stamped a moment earlier).
+            lastPTSMicros = max(captureTimeMicros, lastPTSMicros + 1)
+            return (invalidated ? nil : self.session, k, lastPTSMicros)
         }
         guard let session else { return false }
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        let pts = CMTime(value: CMTimeValue(captureTimeMicros), timescale: 1_000_000)
+        let pts = CMTime(value: CMTimeValue(ptsMicros), timescale: 1_000_000)
         let t0 = Clock.nowNanos()
         let codec = settings.codec
         let is444 = chroma444
@@ -180,11 +209,18 @@ public final class VideoEncoder {
             guard status == noErr, let sampleBuffer, !flags.contains(.frameDropped) else {
                 // The frame the keyframe request rode on never came out; ask again.
                 if key { self.requestKeyframe() }
+                self.onDropped?()
                 return
             }
-            guard let (payload, isKey) = VideoEncoder.makePayload(sampleBuffer, codec: codec, chroma444: is444, captureTimeMicros: captureTimeMicros) else { return }
+            guard let (payload, isKey) = VideoEncoder.makePayload(sampleBuffer, codec: codec, chroma444: is444, still: still,
+                                                                  captureTimeMicros: captureTimeMicros) else {
+                // Encoded but unusable: the receiver's picture no longer matches the encoder's, so start over.
+                self.requestKeyframe()
+                self.onDropped?()
+                return
+            }
             let ms = Double(Clock.nowNanos() - t0) / 1e6
-            self.onEncoded?(EncodedFrame(payload: payload, keyframe: isKey, captureTimeMicros: captureTimeMicros, encodeMillis: ms))
+            self.onEncoded?(EncodedFrame(payload: payload, keyframe: isKey, still: still, captureTimeMicros: captureTimeMicros, encodeMillis: ms))
         }
         if status != noErr, key { requestKeyframe() }
         return status == noErr
@@ -200,7 +236,7 @@ public final class VideoEncoder {
         if let s { VTCompressionSessionInvalidate(s) }
     }
 
-    private static func makePayload(_ sbuf: CMSampleBuffer, codec: VideoCodec, chroma444: Bool, captureTimeMicros: UInt64) -> (Data, Bool)? {
+    private static func makePayload(_ sbuf: CMSampleBuffer, codec: VideoCodec, chroma444: Bool, still: Bool, captureTimeMicros: UInt64) -> (Data, Bool)? {
         guard let block = CMSampleBufferGetDataBuffer(sbuf), let format = CMSampleBufferGetFormatDescription(sbuf) else { return nil }
         var notSync = false
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]], let first = attachments.first {
@@ -215,6 +251,7 @@ public final class VideoEncoder {
         if keyframe { flags |= FrameHeader.flagKeyframe }
         if codec == .hevc { flags |= FrameHeader.flagHEVC }
         if chroma444 { flags |= FrameHeader.flag444 }
+        if still { flags |= FrameHeader.flagStill }
         w.u8(flags)
         w.u64(captureTimeMicros)
         w.u16(UInt16(clamping: Int(dims.width)))
@@ -229,6 +266,14 @@ public final class VideoEncoder {
             }
         }
         var out = w.data
+        // The encoder hands over one contiguous block: append it in a single copy.
+        var contiguous = 0
+        var pointer: UnsafeMutablePointer<CChar>?
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous, totalLengthOut: nil, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
+           contiguous >= length, let pointer {
+            pointer.withMemoryRebound(to: UInt8.self, capacity: length) { out.append($0, count: length) }
+            return (out, keyframe)
+        }
         let headerLength = out.count
         out.count = headerLength + length
         let status = out.withUnsafeMutableBytes { raw -> OSStatus in
@@ -263,6 +308,8 @@ public final class VideoEncoder {
 
 public struct DecodedFrame {
     public let pixelBuffer: CVPixelBuffer
+    /// The sender marked this as a re-encode of the picture before it (show at once; it is not motion).
+    public let still: Bool
     public let captureTimeMicros: UInt64
     public let width: Int
     public let height: Int
@@ -303,6 +350,7 @@ public final class VideoDecoder {
             return
         }
         let keyframe = flags & FrameHeader.flagKeyframe != 0
+        let still = flags & FrameHeader.flagStill != 0
         let codec: VideoCodec = flags & FrameHeader.flagHEVC != 0 ? .hevc : .h264
         if keyframe {
             guard let count = try? r.u8(), count > 0 else {
@@ -333,8 +381,7 @@ public final class VideoDecoder {
             onFailure?() // delta frame before any keyframe
             return
         }
-        let nal = r.rest()
-        guard !nal.isEmpty, let sample = VideoDecoder.makeSampleBuffer(nal, format: format, ptsMicros: captureTime) else {
+        guard r.remaining > 0, let sample = VideoDecoder.makeSampleBuffer(payload, skipping: r.offset, format: format, ptsMicros: captureTime) else {
             onFailure?()
             return
         }
@@ -347,7 +394,7 @@ public final class VideoDecoder {
                 self.onFailure?()
                 return
             }
-            self.onDecoded?(DecodedFrame(pixelBuffer: imageBuffer, captureTimeMicros: captureTime, width: w, height: h,
+            self.onDecoded?(DecodedFrame(pixelBuffer: imageBuffer, still: still, captureTimeMicros: captureTime, width: w, height: h,
                                          decodeMillis: Double(Clock.nowNanos() - t0) / 1e6))
         }
         if status != noErr {
@@ -404,17 +451,20 @@ public final class VideoDecoder {
         return status == noErr ? fd : nil
     }
 
-    private static func makeSampleBuffer(_ nal: Data, format: CMVideoFormatDescription, ptsMicros: UInt64) -> CMSampleBuffer? {
+    /// Wraps the NAL data that follows the first `header` bytes of `payload`, copying it exactly once.
+    private static func makeSampleBuffer(_ payload: Data, skipping header: Int, format: CMVideoFormatDescription, ptsMicros: UInt64) -> CMSampleBuffer? {
+        let length = payload.count - header
+        guard length > 0 else { return nil }
         var block: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: nal.count, blockAllocator: nil, customBlockSource: nil,
-                                                 offsetToData: 0, dataLength: nal.count, flags: 0, blockBufferOut: &block) == kCMBlockBufferNoErr,
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length, blockAllocator: nil, customBlockSource: nil,
+                                                 offsetToData: 0, dataLength: length, flags: 0, blockBufferOut: &block) == kCMBlockBufferNoErr,
             let block else { return nil }
-        let copied = nal.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: nal.count)
+        let copied = payload.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!.advanced(by: header), blockBuffer: block, offsetIntoDestination: 0, dataLength: length)
         }
         guard copied == kCMBlockBufferNoErr else { return nil }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: CMTimeValue(ptsMicros), timescale: 1_000_000), decodeTimeStamp: .invalid)
-        var size = nal.count
+        var size = length
         var sample: CMSampleBuffer?
         let status = CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1,
                                                sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)

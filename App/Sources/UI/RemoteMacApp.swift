@@ -81,6 +81,7 @@ private struct MenuBarContent: View {
 /// real capture, encode, transport, decode and display path, then print what happened and exit.
 ///
 /// Environment: REMOTEMAC_QUALITY=fast|balanced|sharp, REMOTEMAC_444=1, REMOTEMAC_FPS=n, REMOTEMAC_SMOOTH=0,
+/// REMOTEMAC_WINDOW=WxH (window size in points; default 1280x800) or REMOTEMAC_WINDOW=full (the whole screen),
 /// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
 /// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission).
 final class SelfTest {
@@ -133,7 +134,17 @@ final class SelfTest {
         // front — including another app's full-screen Space. Only a non-activating panel owned by an
         // accessory app is allowed there.
         NSApp.setActivationPolicy(.accessory)
-        let window = NSPanel(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800), styleMask: [.titled, .resizable, .nonactivatingPanel],
+        var contentRect = NSRect(x: 80, y: 80, width: 1280, height: 800)
+        if let wanted = env["REMOTEMAC_WINDOW"] {
+            let parts = wanted.split(separator: "x").compactMap { Double($0) }
+            if wanted == "full", let screen = NSScreen.main {
+                contentRect = screen.frame
+            } else if parts.count == 2 {
+                contentRect.size = NSSize(width: parts[0], height: parts[1])
+            }
+        }
+        let fullScreen = env["REMOTEMAC_WINDOW"] == "full"
+        let window = NSPanel(contentRect: contentRect, styleMask: fullScreen ? [.borderless, .nonactivatingPanel] : [.titled, .resizable, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         window.title = "RemoteMac self-test"
         window.contentView = view
@@ -152,7 +163,7 @@ final class SelfTest {
         view.layer?.addSublayer(mover)
         let slide = CABasicAnimation(keyPath: "position.x")
         slide.fromValue = 30
-        slide.toValue = 1250
+        slide.toValue = contentRect.width - 30
         slide.duration = 1.5
         slide.autoreverses = true
         slide.repeatCount = .infinity
@@ -161,8 +172,8 @@ final class SelfTest {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, let s = self.session else { return }
             if s.state == .connected, s.stats.fps > 0 { self.samples.append(s.stats) }
-            print(String(format: "selftest viewer: state=%@ %dx%d%@ fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d",
-                         "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", s.stats.fps, s.stats.latencyMs, s.stats.latencyP95Ms,
+            print(String(format: "selftest viewer: state=%@ %dx%d%@ @%d fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d",
+                         "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", Int(s.streamInfo?.fps ?? 0), s.stats.fps, s.stats.latencyMs, s.stats.latencyP95Ms,
                          s.stats.frameIntervalP95Ms, s.stats.frameIntervalMaxMs, s.stats.playoutDelayMs, s.stats.decodeMs, s.stats.bitrateMbps, s.stats.rttMs,
                          s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets))
             if let h = self.server.currentStats {
