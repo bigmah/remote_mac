@@ -52,8 +52,10 @@ fi
 xcodegen generate --quiet
 
 settings="$(xcodebuild -project RemoteMac.xcodeproj -target RemoteMac -configuration Release RM_SIGNING=team -showBuildSettings 2>/dev/null)"
-team="$(print -r -- "$settings" | awk '$1 == "DEVELOPMENT_TEAM" { print $3; exit }')"
-bundle="$(print -r -- "$settings" | awk '$1 == "PRODUCT_BUNDLE_IDENTIFIER" { print $3; exit }')"
+# awk reads its input to the end in these pipelines rather than exiting at the first match: an early exit
+# closes the pipe on the writer, and under pipefail that failure ends the script without a word.
+team="$(print -r -- "$settings" | awk '$1 == "DEVELOPMENT_TEAM" && !found { print $3; found = 1 }')"
+bundle="$(print -r -- "$settings" | awk '$1 == "PRODUCT_BUNDLE_IDENTIFIER" && !found { print $3; found = 1 }')"
 [[ -n "$team" ]] || die "No RM_TEAM set in Config/Local.xcconfig."
 [[ "$bundle" != com.remotemac.app ]] || die "Set RM_BUNDLE_ID to an identifier of your own in Config/Local.xcconfig."
 # A new build number every release: macOS only replaces an installed camera extension with a newer one.
@@ -99,7 +101,7 @@ codesign --verify --deep --strict "$app" || die "Signature check failed."
 ext="$app/Contents/Library/SystemExtensions/$bundle.CameraExtension.systemextension"
 [[ -d "$ext" ]] || die "The camera extension is missing from the app."
 for item in "$app" "$ext" "$app/Contents/Resources/RemoteMacAudio.driver"; do
-    authority="$(codesign -dvv "$item" 2>&1 | awk -F= '/^Authority=/ { print $2; exit }')"
+    authority="$(codesign -dvv "$item" 2>&1 | awk -F= '/^Authority=/ && !found { print $2; found = 1 }')"
     [[ "$authority" == "Developer ID Application:"* ]] || die "${item:t} is signed by '$authority', not Developer ID."
     print -- "    ${item:t}: $authority"
 done
