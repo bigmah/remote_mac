@@ -11,11 +11,21 @@ One app does both jobs; each Mac picks its role in the window.
 
 ## Install
 
+On each Mac (run it again to update):
+
     curl -fsSL https://raw.githubusercontent.com/bigmah/remote_mac/main/install.sh | bash
 
-Builds the current source and puts `RemoteMac.app` in `/Applications`; run it again to update. It needs
-Xcode, and installs xcodegen with Homebrew if it is missing. For a team-signed build (see below) end the
-line with `bash -s -- team`.
+Downloads the latest Developer ID signed, notarized build from this repository's releases, installs it in
+`/Applications` with the microphone driver, turns on sharing and open at login, and installs the camera
+extension. No Xcode or developer account needed. macOS still asks once per Mac for you to approve the
+camera extension and grant Screen Recording, Accessibility and Camera.
+
+To build from source instead, end the line with `bash -s -- local` or `bash -s -- team` (needs Xcode).
+
+## Publish releases (the Mac with the developer account)
+
+    scripts/setup-macbook.sh       # once: tools, team, certificate, notarization credentials
+    scripts/release.sh --publish   # each release: build, sign, notarize, upload
 
 ## Build
 

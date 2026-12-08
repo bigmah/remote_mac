@@ -179,6 +179,11 @@ final class AppModel: ObservableObject {
         } else if hostEnabled {
             startHosting()
         }
+        if arguments.setup {
+            if !hostEnabled { hostEnabled = true } // saved, so sharing stays on after a restart
+            setLaunchAtLogin(true)
+            if cameraExtensionBundled { installCamera() }
+        }
         if arguments.viewOnly { viewerSettings.viewOnly = true }
         if let target = arguments.connect {
             connect(to: target, accessKey: arguments.key ?? savedKey(for: target) ?? "")
@@ -383,6 +388,8 @@ final class AppModel: ObservableObject {
 ///   --view-only                 with --connect: watch without sending keyboard or mouse
 ///   --port=<n>                  listen port
 ///   --selftest=<seconds>        host + viewer in this process over loopback, print stats, exit
+///   --setup                     first-run setup for a host: install the camera extension, turn on
+///                               sharing (saved) and open at login. Used by install.sh.
 struct LaunchArguments {
     var host = false
     var connect: ViewerTarget?
@@ -390,6 +397,7 @@ struct LaunchArguments {
     var port: UInt16?
     var viewOnly = false
     var selfTestSeconds: Double?
+    var setup = false
 
     static func parse(_ args: [String] = CommandLine.arguments) -> LaunchArguments {
         var result = LaunchArguments()
@@ -410,6 +418,8 @@ struct LaunchArguments {
             switch name {
             case "--host":
                 result.host = true
+            case "--setup":
+                result.setup = true
             case "--view-only":
                 result.viewOnly = true
             case "--connect":
