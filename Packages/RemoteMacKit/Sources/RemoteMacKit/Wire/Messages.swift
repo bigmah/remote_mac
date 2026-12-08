@@ -55,6 +55,18 @@ public enum VideoCodec: UInt8, Equatable, Sendable {
     case h264 = 2
 }
 
+/// Which of the host's displays the viewer is shown.
+public enum RemoteDisplayChoice: UInt8, Equatable, Sendable {
+    /// A display made for this viewer if the host has no monitor of its own (a Mac mini in a cupboard);
+    /// otherwise the host's.
+    case automatic = 0
+    /// Always a display made for this viewer: the size and sharpness of its window, the refresh rate of
+    /// its screen. Monitors attached to the host mirror it for as long as the viewer is connected.
+    case matched = 1
+    /// Always the host's own display, whatever it is.
+    case hostsOwn = 2
+}
+
 /// What the viewer would like the host to stream. Sent in the hello and again whenever
 /// the viewer window changes size or the user changes a quality setting.
 public struct VideoRequest: Equatable {
@@ -69,9 +81,14 @@ public struct VideoRequest: Equatable {
     public var clientSideCursor: Bool
     /// Cap on the long edge of the stream in pixels (0 = no cap beyond the viewport).
     public var maxLongEdge: UInt16
+    /// Pixels per point on the viewer's screen (2 on a Retina display), so a display made for the viewer
+    /// is as sharp as its window. 0 = not said (a viewer from before this field existed).
+    public var viewportScale: UInt8
+    public var display: RemoteDisplayChoice
 
     public init(viewportWidth: UInt16, viewportHeight: UInt16, maxFPS: UInt8 = 60, maxBitrateKbps: UInt32 = 40_000,
-                prefer444: Bool = false, clientSideCursor: Bool = true, maxLongEdge: UInt16 = 0) {
+                prefer444: Bool = false, clientSideCursor: Bool = true, maxLongEdge: UInt16 = 0,
+                viewportScale: UInt8 = 0, display: RemoteDisplayChoice = .automatic) {
         self.viewportWidth = viewportWidth
         self.viewportHeight = viewportHeight
         self.maxFPS = maxFPS
@@ -79,15 +96,26 @@ public struct VideoRequest: Equatable {
         self.prefer444 = prefer444
         self.clientSideCursor = clientSideCursor
         self.maxLongEdge = maxLongEdge
+        self.viewportScale = viewportScale
+        self.display = display
     }
 
+    // Fields are only ever added at the end. A reader stops where its own version ends, and takes the
+    // defaults for anything a shorter (older) message leaves out, so either end can be the newer one.
     func encode(into w: inout ByteWriter) {
         w.u16(viewportWidth); w.u16(viewportHeight); w.u8(maxFPS); w.u32(maxBitrateKbps)
         w.bool(prefer444); w.bool(clientSideCursor); w.u16(maxLongEdge)
+        w.u8(viewportScale); w.u8(display.rawValue)
     }
     static func decode(from r: inout ByteReader) throws -> VideoRequest {
-        VideoRequest(viewportWidth: try r.u16(), viewportHeight: try r.u16(), maxFPS: try r.u8(), maxBitrateKbps: try r.u32(),
-                     prefer444: try r.bool(), clientSideCursor: try r.bool(), maxLongEdge: try r.u16())
+        var v = VideoRequest(viewportWidth: try r.u16(), viewportHeight: try r.u16(), maxFPS: try r.u8(), maxBitrateKbps: try r.u32(),
+                             prefer444: try r.bool(), clientSideCursor: try r.bool(), maxLongEdge: try r.u16())
+        if r.remaining >= 2 {
+            v.viewportScale = try r.u8()
+            // A choice this version doesn't know is one it can't honour: show the host's own display.
+            v.display = RemoteDisplayChoice(rawValue: try r.u8()) ?? .hostsOwn
+        }
+        return v
     }
 }
 
@@ -131,8 +159,13 @@ public struct StreamInfo: Equatable {
     public var chroma444: Bool
     /// True when the host is compositing the pointer into the video (viewer should hide its own).
     public var cursorInVideo: Bool
+    /// How often the display being shown refreshes (Hz): the most frames per second there can be,
+    /// whatever was asked for. 0 = not said.
+    public var displayRefresh: UInt8
+    /// The display was made for this viewer (see `RemoteDisplayChoice`) rather than being the host's own.
+    public var displayMadeForViewer: Bool
     public init(width: UInt16, height: UInt16, displayPointsWidth: UInt16, displayPointsHeight: UInt16, fps: UInt8,
-                codec: VideoCodec, chroma444: Bool, cursorInVideo: Bool) {
+                codec: VideoCodec, chroma444: Bool, cursorInVideo: Bool, displayRefresh: UInt8 = 0, displayMadeForViewer: Bool = false) {
         self.width = width
         self.height = height
         self.displayPointsWidth = displayPointsWidth
@@ -141,6 +174,8 @@ public struct StreamInfo: Equatable {
         self.codec = codec
         self.chroma444 = chroma444
         self.cursorInVideo = cursorInVideo
+        self.displayRefresh = displayRefresh
+        self.displayMadeForViewer = displayMadeForViewer
     }
 }
 
@@ -220,6 +255,7 @@ public enum ControlMessage: Equatable {
         case let .streamInfo(s):
             w.u8(6); w.u16(s.width); w.u16(s.height); w.u16(s.displayPointsWidth); w.u16(s.displayPointsHeight)
             w.u8(s.fps); w.u8(s.codec.rawValue); w.bool(s.chroma444); w.bool(s.cursorInVideo)
+            w.u8(s.displayRefresh); w.bool(s.displayMadeForViewer) // added later: see VideoRequest.encode
         case .requestKeyframe:
             w.u8(7)
         case let .cursorShape(c):
@@ -258,8 +294,13 @@ public enum ControlMessage: Equatable {
         case 6:
             let w = try r.u16(), h = try r.u16(), pw = try r.u16(), ph = try r.u16(), fps = try r.u8()
             guard let codec = VideoCodec(rawValue: try r.u8()) else { throw WireError.malformed }
-            self = .streamInfo(StreamInfo(width: w, height: h, displayPointsWidth: pw, displayPointsHeight: ph, fps: fps, codec: codec,
-                                          chroma444: try r.bool(), cursorInVideo: try r.bool()))
+            var info = StreamInfo(width: w, height: h, displayPointsWidth: pw, displayPointsHeight: ph, fps: fps, codec: codec,
+                                  chroma444: try r.bool(), cursorInVideo: try r.bool())
+            if r.remaining >= 2 {
+                info.displayRefresh = try r.u8()
+                info.displayMadeForViewer = try r.bool()
+            }
+            self = .streamInfo(info)
         case 7:
             self = .requestKeyframe
         case 8:

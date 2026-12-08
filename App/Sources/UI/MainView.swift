@@ -190,6 +190,13 @@ private struct SharePane: View {
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
+                        if s.displayHz > 0 {
+                            LabeledContent("Display") {
+                                Text(s.displayMadeForViewer ? "Made to fit the viewer · \(s.displayHz) Hz" : "This Mac's own · \(s.displayHz) Hz")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     Button("Disconnect Viewer") { model.disconnectClient() }
                 }

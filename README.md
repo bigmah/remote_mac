@@ -72,15 +72,40 @@ viewer's camera and microphone switch on only while an app on the host is actual
 
 Toolbar and menu options: camera / microphone on, off or automatic and which camera; picture quality
 (Sharpest, pixel for pixel — the default · Balanced 1440p · Fastest 1080p); frame rate (Automatic — the
-refresh rate of the viewer's display, up to 120 fps — or 30 / 60 / 120); 4:4:4 colour for crisper
-coloured text; smooth motion; view only; statistics overlay; whether ⌘Tab, ⌘Space and friends go to the
-host (needs Accessibility on the viewer).
+refresh rate of the viewer's display, up to 120 fps — or 30 / 60 / 120); which display to be shown (see
+below); 4:4:4 colour for crisper coloured text; smooth motion; view only; statistics overlay; whether
+⌘Tab, ⌘Space and friends go to the host (needs Accessibility on the viewer).
+
+### A host with no monitor
+
+A Mac with nothing plugged in still has a display as far as macOS is concerned: a stand-in of 1920×1080
+points, not Retina, refreshing 60 times a second. Streamed as it is, it can never look sharper or move
+more smoothly than that, however fast everything else is.
+
+So for such a host RemoteMac makes a display to fit the viewer instead: the size of the viewer's window
+in points, Retina if the viewer's screen is, refreshing as fast as the viewer's screen (up to 120 Hz).
+The desktop is rendered for the viewer in the first place — pixel for pixel, with nothing scaled — and it
+follows the window when that is resized or goes full screen. The display stays for as long as the Mac is
+shared, so windows are where they were left at the next connection; it goes when a monitor is plugged in
+or sharing is switched off.
+
+*Remote Display* in the viewer's options chooses: **Automatic** (the above: a display made to fit when the
+host has no monitor of its own, otherwise the host's), **Made to Fit This Window** (always; monitors
+attached to the host mirror it while the viewer is connected and get their own picture back afterwards),
+or **The Other Mac's Own**. The statistics overlay and the host's window say which is in use and how often
+it refreshes. Both Macs need a version that knows about this; with an older one on either end the host's
+own display is shown, as before.
+
+The display is made with the mechanism macOS itself uses for Sidecar and AirPlay displays. That is not
+public API: if a future macOS takes it away, or anything about it fails, the host's own display is shown.
 
 ## How it stays smooth
 
 * By default the host's screen is sent pixel for pixel — scaled down only when the viewer's window has
   fewer pixels — at the refresh rate of the viewer's display, up to 120 fps. The viewer places the picture
   on whole pixels, so a stream that matches the window is never resampled.
+* No stream has more frames a second than the display it is a picture of refreshes. A host without a
+  monitor gets a display made to fit the viewer (above), so that this is the viewer's rate and not 60.
 * ScreenCaptureKit delivers frames only when the screen changes, already scaled on the GPU to the size of
   the viewer's window.
 * Hardware HEVC with no frame reordering; a new keyframe only when the viewer asks for one. The encoder is
@@ -116,14 +141,22 @@ Measured on one MacBook Pro (M4 Pro, 120 Hz display) streaming to itself, captur
 | 3202×2070 | 119.9 fps | 8.3 ms | 16 ms |
 | 2558×1654, 60 fps chosen | 60.1 fps | 16.7 ms | 10 ms |
 
+The same Mac streaming a display made to fit the viewer's window (nothing else on it but a moving test
+pattern): 2560×1600 at 120.0 fps with 8 ms median latency, 3400×1960 at 120 fps with 10–15 ms.
+
 Over Wi-Fi expect that plus the network's latency. The hardware encoder sets the limit: it needs about
-5 ms for a 2560×1440 frame and 10 ms for 3456×2234, and tops out near 110 frames a second at that size,
-so a 16-inch MacBook Pro's whole screen at native resolution streams at 60 fps and anything a little
-smaller at 120.
+5 ms for a 2560×1440 frame and 10 ms for 3456×2234, and tops out near 110 frames a second at that size
+(107 at 3840×2160), so a 16-inch MacBook Pro's whole screen, or a 4K monitor's, streams at 60 fps at
+native resolution and anything a little smaller at 120. HEVC is the faster of the two codecs here: H.264
+manages 62 frames a second at 3840×2160.
+
+The host's window and the statistics overlay count frames of the screen changing. The passes that
+sharpen a still picture (about 33 a second, for a second or so after the screen stops moving) are not
+counted: they used to make a nearly idle screen read as "30–40 fps".
 
 ## Tests
 
-    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, playout (54 tests)
+    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, playout (56 tests)
     scripts/selftest.sh 10                     # real capture → encode → UDP → decode → display, in one process
     scripts/test-driver.sh                     # loads the audio driver in a harness (ASan/UBSan) and exercises it
 
@@ -131,7 +164,11 @@ smaller at 120.
 environment: `REMOTEMAC_FPS=60`, `REMOTEMAC_QUALITY=fast|balanced|sharp`, `REMOTEMAC_444=1`,
 `REMOTEMAC_WINDOW=1700x1060` (viewer window size in points; `full` for the whole screen),
 `REMOTEMAC_SMOOTH=0`, `REMOTEMAC_TEST_INPUT=1` (moves the pointer briefly and taps F19; needs
-Accessibility), `REMOTEMAC_TEST_MIC=1` (sends the microphone through the uplink), `REMOTEMAC_LOG=1`.
+Accessibility), `REMOTEMAC_TEST_MIC=1` (sends the microphone through the uplink), `REMOTEMAC_LOG=1`,
+`REMOTEMAC_DISPLAY=matched|own` (stream a display made to fit the test window, or this Mac's own),
+`REMOTEMAC_SWITCH_DISPLAY=matched|own` (change that half way), `REMOTEMAC_RESIZE=1700x980` (resize the
+window half way). In the self-test a display made to fit sits beside this Mac's screens, which are left
+alone, rather than taking the desktop over as it does on a host.
 
 `swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 10 --loss 0.02 --udp` (in
 `Packages/RemoteMacKit`) benchmarks the pipeline headlessly with synthetic content and packet loss, and
@@ -158,7 +195,10 @@ The host listens on TCP and UDP port 47823 and advertises `_remotemac._tcp` over
 
 ## Limits
 
-* One viewer at a time (a new one replaces the current one), one display (the host's main display).
+* One viewer at a time (a new one replaces the current one), one display: the host's main display, or
+  one made to fit the viewer.
+* Taking the desktop over on a host that does have monitors (*Made to Fit This Window*) has only been
+  exercised with stand-in displays, not with real monitors mirroring.
 * The access key is the only credential: anyone who has it can see and control the host. Use
   **New Key…** to revoke it.
 * Trackpad pinch and rotate gestures are not forwarded (scrolling, including momentum, is).

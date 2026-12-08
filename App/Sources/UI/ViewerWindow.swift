@@ -59,7 +59,7 @@ struct ViewerRootView: View {
             RemoteDisplayRepresentable(session: session, systemKeyMode: model.systemKeyMode)
             overlay
             if model.showStats, session.state == .connected {
-                StatsHUD(stats: session.stats)
+                StatsHUD(stats: session.stats, info: session.streamInfo)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(10)
                     .allowsHitTesting(false)
@@ -81,6 +81,11 @@ struct ViewerRootView: View {
                         Text("30 fps").tag(30)
                         Text("60 fps").tag(60)
                         Text("120 fps").tag(120)
+                    }
+                    Picker("Remote Display", selection: $model.viewerSettings.display) {
+                        Text("Automatic").tag(RemoteDisplayChoice.automatic)
+                        Text("Made to Fit This Window").tag(RemoteDisplayChoice.matched)
+                        Text("The Other Mac's Own").tag(RemoteDisplayChoice.hostsOwn)
                     }
                     Toggle("Sharper Coloured Text (4:4:4)", isOn: $model.viewerSettings.chroma444)
                     Toggle("Smooth Motion", isOn: $model.viewerSettings.smoothPlayout)
@@ -150,10 +155,22 @@ struct ViewerRootView: View {
 
 private struct StatsHUD: View {
     let stats: ViewerStats
+    let info: StreamInfo?
+
+    /// What is behind the picture: the frame rate being streamed, and the display it is a picture of —
+    /// which sets the most frames a second there can be, whatever was asked for.
+    private var source: String {
+        guard let info, info.fps > 0 else { return "" }
+        var text = "  of \(info.fps)"
+        if info.displayRefresh > 0 {
+            text += info.displayMadeForViewer ? "  ·  display made to fit, \(info.displayRefresh) Hz" : "  ·  the other Mac's display, \(info.displayRefresh) Hz"
+        }
+        return text
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(String(format: "%d×%d%@  %.0f fps", stats.width, stats.height, stats.chroma444 ? " 4:4:4" : "", stats.fps))
+            Text(String(format: "%d×%d%@  %.0f fps", stats.width, stats.height, stats.chroma444 ? " 4:4:4" : "", stats.fps) + source)
             Text(String(format: "latency %.0f ms (p95 %.0f)  of which smoothing %.1f ms  decode %.1f ms", stats.latencyMs, stats.latencyP95Ms, stats.playoutDelayMs, stats.decodeMs))
             Text(String(format: "frame spacing p95 %.1f ms  worst %.1f ms", stats.frameIntervalP95Ms, stats.frameIntervalMaxMs))
             Text(String(format: "%.1f Mbps  rtt %.1f ms  repaired %d  keyframes %d", stats.bitrateMbps, stats.rttMs, stats.lostPackets, stats.keyframeRequests))

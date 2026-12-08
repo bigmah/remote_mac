@@ -151,6 +151,7 @@ final class AppModel: ObservableObject {
         v.playAudio = defaults.object(forKey: "playAudio") as? Bool ?? true
         v.smoothPlayout = defaults.object(forKey: "smoothPlayout") as? Bool ?? true
         v.syncClipboard = defaults.object(forKey: "syncClipboard") as? Bool ?? true
+        v.display = (defaults.object(forKey: "remoteDisplay") as? Int).flatMap { RemoteDisplayChoice(rawValue: UInt8(clamping: $0)) } ?? v.display
         viewerSettings = v
 
         if let saved = HostKeyStore.load() {
@@ -206,11 +207,13 @@ final class AppModel: ObservableObject {
             sleepGuard = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "RemoteMac is sharing this Mac")
         }
         hostStatus = .starting
+        MainActor.assumeIsolated { HostDisplayManager.shared.setSharing(true) }
         server.start(config: HostConfiguration(accessKey: accessKey, hostName: hostName, port: port, muteSpeakers: muteSpeakers))
     }
 
     private func stopHosting() {
         server.stop()
+        MainActor.assumeIsolated { HostDisplayManager.shared.setSharing(false) }
         if let sleepGuard { ProcessInfo.processInfo.endActivity(sleepGuard) }
         sleepGuard = nil
     }
@@ -384,6 +387,7 @@ final class AppModel: ObservableObject {
         defaults.set(v.playAudio, forKey: "playAudio")
         defaults.set(v.smoothPlayout, forKey: "smoothPlayout")
         defaults.set(v.syncClipboard, forKey: "syncClipboard")
+        defaults.set(Int(v.display.rawValue), forKey: "remoteDisplay")
         for s in sessions { s.settings = v }
     }
 }

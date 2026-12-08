@@ -136,18 +136,23 @@ final class RemoteDisplayView: NSView {
         return fps > 0 ? fps : 60
     }
 
+    /// Pixels per point on the screen this window is on (2 on a Retina display).
+    private var backingScale: Int {
+        Int((window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2).rounded())
+    }
+
     private func scheduleViewportUpdate() {
         guard window != nil, bounds.width > 32, bounds.height > 32 else { return }
         if !didConnect {
             // First real size: connect now, so the host streams at the right resolution from frame one.
             didConnect = true
-            session.connect(viewportPixels: viewportPixels, displayFPS: displayFPS)
+            session.connect(viewportPixels: viewportPixels, displayFPS: displayFPS, scale: backingScale)
             return
         }
         resizeDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.session.updateViewport(pixels: self.viewportPixels, displayFPS: self.displayFPS)
+            self.session.updateViewport(pixels: self.viewportPixels, displayFPS: self.displayFPS, scale: self.backingScale)
         }
         resizeDebounce = work
         // While a live resize is in progress don't rebuild the remote encoder on every step.
@@ -173,6 +178,9 @@ final class RemoteDisplayView: NSView {
                 newContent.width = (maxH * streamAspect).rounded()
             }
         }
+        // A display made to fit this window already has its shape, give or take the rounding to whole
+        // points: leave the window alone rather than nudge it a point and have the host follow.
+        guard abs(newContent.width - content.width) >= 2 || abs(newContent.height - content.height) >= 2 else { return }
         var frame = window.frame
         let newHeight = newContent.height + chromeHeight
         frame.origin.y += frame.height - newHeight

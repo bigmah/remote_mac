@@ -55,6 +55,9 @@ struct ViewerSettings {
     var playAudio = true
     /// Show frames on an even schedule (a few ms of buffering) instead of the instant each one arrives.
     var smoothPlayout = true
+    /// Which of the host's displays to be shown: one made to fit this window when the host has no
+    /// monitor of its own (the default), always one made to fit, or always the host's own.
+    var display: RemoteDisplayChoice = .automatic
     /// Watch without controlling: nothing typed or clicked here is sent.
     var viewOnly = false
     var syncClipboard = true
@@ -62,6 +65,8 @@ struct ViewerSettings {
 }
 
 struct ViewerStats {
+    /// Frames of the remote screen changing that reached this screen. Passes that only sharpen a still
+    /// picture are not counted.
     var fps: Double = 0
     var bitrateMbps: Double = 0
     var latencyMs: Double = 0
@@ -157,6 +162,7 @@ final class ViewerSession: ObservableObject, Identifiable {
     private var live: ViewerSettings // copy of `settings` owned by the session queue
     private var viewport = CGSize(width: 1920, height: 1080)
     private var displayFPS = 60 // what the screen showing the stream can refresh at
+    private var viewportScale = 2 // pixels per point on that screen
     private var activity: NSObjectProtocol?
     private var lastSentRequest: VideoRequest?
     private var delay = DelayEstimator()
@@ -192,14 +198,16 @@ final class ViewerSession: ObservableObject, Identifiable {
 
     // MARK: Connect
 
-    /// `viewportPixels` is the size the stream will be shown at and `displayFPS` how often that screen
-    /// refreshes, so the host can match both from the first frame.
-    func connect(viewportPixels: CGSize, displayFPS: Int) {
+    /// `viewportPixels` is the size the stream will be shown at, `scale` how many of those pixels make a
+    /// point and `displayFPS` how often that screen refreshes, so the host can match all three from the
+    /// first frame.
+    func connect(viewportPixels: CGSize, displayFPS: Int, scale: Int) {
         guard state == .idle else { return }
         state = .connecting
         queue.async { [self] in
             viewport = viewportPixels
             self.displayFPS = displayFPS
+            viewportScale = scale
             let endpoint: NWEndpoint
             switch target {
             case let .bonjour(host): endpoint = host.endpoint
@@ -250,7 +258,8 @@ final class ViewerSession: ObservableObject, Identifiable {
         let fps = live.maxFPS == ViewerSettings.automaticFPS ? min(max(displayFPS, 30), 120) : live.maxFPS
         return VideoRequest(viewportWidth: UInt16(clamping: Int(viewport.width)), viewportHeight: UInt16(clamping: Int(viewport.height)),
                      maxFPS: UInt8(clamping: fps), maxBitrateKbps: UInt32(live.maxBitrateMbps * 1000),
-                     prefer444: live.chroma444, clientSideCursor: true, maxLongEdge: live.quality.maxLongEdge)
+                     prefer444: live.chroma444, clientSideCursor: true, maxLongEdge: live.quality.maxLongEdge,
+                     viewportScale: UInt8(clamping: viewportScale), display: live.display)
     }
 
     private func handleFrame(_ frame: Data) {
@@ -430,7 +439,7 @@ final class ViewerSession: ObservableObject, Identifiable {
         let offset = transport?.remoteClockOffsetMicros ?? 0
         let latencyMs = Double(Int64(Clock.nowMicros()) + offset - Int64(frame.captureTimeMicros)) / 1000 + lead * 1000
         statsLock.withLock {
-            frameCount += 1
+            if !frame.still { frameCount += 1 }
             // Spacing is about motion: a still picture being sharpened has no cadence to judge.
             if lastPresent > 0, !frame.still { intervals.add((shown - lastPresent) * 1000) }
             lastPresent = frame.still ? 0 : shown
@@ -449,13 +458,14 @@ final class ViewerSession: ObservableObject, Identifiable {
         control?.send(.input(event))
     }
 
-    /// The view tells us how many pixels it has and how fast its screen refreshes; the host is asked to
-    /// match (debounced by the view).
-    func updateViewport(pixels: CGSize, displayFPS: Int) {
+    /// The view tells us how many pixels it has, how many make a point and how fast its screen
+    /// refreshes; the host is asked to match (debounced by the view).
+    func updateViewport(pixels: CGSize, displayFPS: Int, scale: Int) {
         queue.async { [self] in
             guard pixels.width >= 64, pixels.height >= 64 else { return }
             viewport = pixels
             self.displayFPS = displayFPS
+            viewportScale = scale
             sendRequestIfChanged()
         }
     }

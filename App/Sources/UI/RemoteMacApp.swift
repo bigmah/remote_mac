@@ -82,6 +82,9 @@ private struct MenuBarContent: View {
 ///
 /// Environment: REMOTEMAC_QUALITY=fast|balanced|sharp, REMOTEMAC_444=1, REMOTEMAC_FPS=n, REMOTEMAC_SMOOTH=0,
 /// REMOTEMAC_WINDOW=WxH (window size in points; default 1280x800) or REMOTEMAC_WINDOW=full (the whole screen),
+/// REMOTEMAC_DISPLAY=matched|own (stream a display made to fit the window — beside this Mac's screens, which
+/// are left alone — or this Mac's own; default: automatic), REMOTEMAC_SWITCH_DISPLAY=matched|own (change that
+/// choice half way), REMOTEMAC_RESIZE=WxH (resize the window half way),
 /// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
 /// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission).
 final class SelfTest {
@@ -97,6 +100,9 @@ final class SelfTest {
     private var micPackets = 0
     private var micPeak: Float = 0
     private var failures: [String] = []
+    private var wantsMadeDisplay = false
+    private var madeDisplayWindow: NSWindow?
+    private var sawMadeDisplay = false
 
     init(seconds: Double, port: UInt16) {
         self.seconds = seconds
@@ -122,6 +128,20 @@ final class SelfTest {
         if env["REMOTEMAC_444"] != nil { settings.chroma444 = true }
         if env["REMOTEMAC_SMOOTH"] == "0" { settings.smoothPlayout = false }
         if let fps = env["REMOTEMAC_FPS"].flatMap({ Int($0) }) { settings.maxFPS = fps }
+        let displayChoices: [String: RemoteDisplayChoice] = ["matched": .matched, "own": .hostsOwn]
+        if let choice = env["REMOTEMAC_DISPLAY"].flatMap({ displayChoices[$0] }) { settings.display = choice }
+        let switchTo = env["REMOTEMAC_SWITCH_DISPLAY"].flatMap { displayChoices[$0] }
+        if settings.display == .matched || switchTo == .matched {
+            wantsMadeDisplay = true
+            // Whoever runs the test is using this Mac's screens: don't make them mirror the test's display.
+            MainActor.assumeIsolated { HostDisplayManager.shared.leavesOtherDisplaysAlone = true }
+        }
+        if let switchTo {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds / 2) { [weak self] in
+                print("selftest: asking for display \(switchTo)")
+                self?.session?.settings.display = switchTo
+            }
+        }
         testMic = env["REMOTEMAC_TEST_MIC"] != nil
         if testMic { settings.micMode = .on }
         let session = ViewerSession(target: .address(host: "127.0.0.1", port: port), accessKey: key, settings: settings)
@@ -172,10 +192,13 @@ final class SelfTest {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, let s = self.session else { return }
             if s.state == .connected, s.stats.fps > 0 { self.samples.append(s.stats) }
-            print(String(format: "selftest viewer: state=%@ %dx%d%@ @%d fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d",
+            self.animateMadeDisplay()
+            if s.streamInfo?.displayMadeForViewer == true { self.sawMadeDisplay = true }
+            let display = s.streamInfo.map { "\($0.displayMadeForViewer ? "made to fit" : "own") \($0.displayPointsWidth)x\($0.displayPointsHeight)pt \($0.displayRefresh)Hz" } ?? "?"
+            print(String(format: "selftest viewer: state=%@ %dx%d%@ @%d fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d display=%@",
                          "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", Int(s.streamInfo?.fps ?? 0), s.stats.fps, s.stats.latencyMs, s.stats.latencyP95Ms,
                          s.stats.frameIntervalP95Ms, s.stats.frameIntervalMaxMs, s.stats.playoutDelayMs, s.stats.decodeMs, s.stats.bitrateMbps, s.stats.rttMs,
-                         s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets))
+                         s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets, display))
             if let h = self.server.currentStats {
                 print(String(format: "selftest host:   %dx%d fps=%.0f encode=%.1fms bitrate=%.1f/%.0fMbps  mic packets=%d peak=%.3f (viewer mic live=%@)",
                              h.width, h.height, h.fps, h.encodeMs, h.bitrateMbps, h.targetMbps, h.micPackets, h.micPeak, "\(s.micLive)"))
@@ -186,7 +209,46 @@ final class SelfTest {
         if env["REMOTEMAC_TEST_INPUT"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + min(3, seconds / 2)) { [weak self] in self?.testInput() }
         }
+        if let parts = env["REMOTEMAC_RESIZE"]?.split(separator: "x").compactMap({ Double($0) }), parts.count == 2 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds / 2) { [weak self] in
+                print("selftest: resizing the window to \(Int(parts[0]))x\(Int(parts[1]))")
+                self?.window?.setContentSize(NSSize(width: parts[0], height: parts[1]))
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.finish() }
+    }
+
+    /// A display made for the viewer sits beside this Mac's screens during the test, with nothing on it.
+    /// Put something there that changes on every refresh, and keep it filling the display as it resizes.
+    private func animateMadeDisplay() {
+        let id = HostDisplayManager.currentID
+        guard wantsMadeDisplay, id != 0,
+              let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }) else { return }
+        if let existing = madeDisplayWindow {
+            if existing.frame != screen.frame { existing.setFrame(screen.frame, display: true) }
+            return
+        }
+        let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let content = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.darkGray.cgColor
+        let mover = CALayer()
+        mover.backgroundColor = NSColor.systemOrange.cgColor
+        mover.frame = CGRect(x: 0, y: 120, width: 90, height: 90)
+        content.layer?.addSublayer(mover)
+        let slide = CABasicAnimation(keyPath: "position.x")
+        slide.fromValue = 45
+        slide.toValue = 900
+        slide.duration = 1.5
+        slide.autoreverses = true
+        slide.repeatCount = .infinity
+        mover.add(slide, forKey: "slide")
+        panel.contentView = content
+        panel.level = .statusBar
+        panel.hidesOnDeactivate = false
+        panel.setFrame(screen.frame, display: true)
+        panel.orderFrontRegardless()
+        madeDisplayWindow = panel
     }
 
     /// Sends a pointer move and an F19 key press through the whole chain and checks the system saw them.
@@ -230,6 +292,7 @@ final class SelfTest {
             print(String(format: "selftest summary: %d s steady, mean %.1f fps, latency median %.1f ms / worst p95 %.1f ms, frame spacing p95 %.1f ms / worst %.1f ms, audio packets %d, input: %@",
                          steady.count, fps, latency, latencyP95, pacing, worstGap, steady.last?.audioPackets ?? 0, inputResult))
             if (steady.last?.audioPackets ?? 0) == 0 { failures.append("no system audio arrived") }
+            if wantsMadeDisplay, !sawMadeDisplay { failures.append("the stream never came from a display made for the viewer") }
             if testMic {
                 print(String(format: "selftest microphone: %d packets reached the host (%.0f/s expected 200), peak level %.3f", micPackets, Double(micPackets) / Double(max(1, samples.count)), micPeak))
                 if micPackets < 100 * steady.count { failures.append("microphone audio did not reach the host") }

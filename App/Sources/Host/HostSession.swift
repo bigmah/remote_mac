@@ -15,6 +15,8 @@ struct HostConfiguration {
 }
 
 struct HostSessionStats {
+    /// Frames of the screen changing. Passes that only sharpen a still picture are not counted: they
+    /// say nothing about how smoothly anything moves.
     var fps: Double = 0
     var bitrateMbps: Double = 0
     var targetMbps: Double = 0
@@ -22,6 +24,10 @@ struct HostSessionStats {
     var width = 0
     var height = 0
     var rttMs: Double = 0
+    /// How often the display being shown refreshes: the most frames per second there can be.
+    var displayHz = 0
+    /// The display was made for this viewer rather than being this Mac's own.
+    var displayMadeForViewer = false
     var cameraActive = false
     var micActive = false
     /// Microphone audio received from the viewer: packets so far and the loudest recent sample (0…1).
@@ -51,6 +57,9 @@ final class HostSession {
 
     private var transport: MediaTransport?
     private let capturer = ScreenCapturer()
+    /// Starting, changing and stopping the capture (and the display it shows) take a moment each and
+    /// must happen one after another, in the order they were asked for. Session queue.
+    private var captureWork: Task<Void, Never>?
     private let captureQueue = DispatchQueue(label: "remotemac.host.encode", qos: .userInteractive)
     private let injector = InputInjector()
     private let cursorMonitor = CursorMonitor()
@@ -245,7 +254,7 @@ final class HostSession {
             // A different picture may manage a frame rate the old one could not: let it try again.
             let viewport = Int(r.viewportWidth) * Int(r.viewportHeight)
             if fpsCap != nil, r.maxFPS != request.maxFPS || r.prefer444 != request.prefer444 || r.maxLongEdge != request.maxLongEdge
-                || viewport * 10 < fpsCapViewport * 9 {
+                || r.display != request.display || viewport * 10 < fpsCapViewport * 9 {
                 fpsCap = nil
                 fpsRetryAt = nil
                 fpsRetryInterval = 60
@@ -268,6 +277,14 @@ final class HostSession {
     }
 
     // MARK: Streaming
+
+    private func enqueueCaptureWork(_ work: @escaping () async -> Void) {
+        let previous = captureWork
+        captureWork = Task {
+            await previous?.value
+            await work()
+        }
+    }
 
     private func captureConfig() -> ScreenCapturer.Config {
         var maxW = Int(request.viewportWidth), maxH = Int(request.viewportHeight)
@@ -329,10 +346,14 @@ final class HostSession {
         }
 
         let config = captureConfig()
-        Task { [weak self] in
+        let request = self.request
+        let session = id
+        enqueueCaptureWork { [weak self] in
             guard let self else { return }
             do {
-                let geometry = try await self.capturer.start(config: config)
+                // Which display the viewer sees: this Mac's own, or one made to fit the viewer.
+                let displayID = await HostDisplayManager.shared.prepare(for: request, session: session)
+                let geometry = try await self.capturer.start(config: config, displayID: displayID)
                 self.queue.async {
                     self.injector.setDisplayBounds(geometry.bounds)
                     Log.info("capture started \(geometry.streamWidth)x\(geometry.streamHeight) for \(self.clientName)")
@@ -376,9 +397,29 @@ final class HostSession {
 
     private func reconfigureCapture() {
         let config = captureConfig()
-        Task { [weak self] in
+        let request = self.request
+        let session = id
+        enqueueCaptureWork { [weak self] in
             guard let self else { return }
-            if let geometry = try? await self.capturer.update(config: config) {
+            // A display made for the viewer follows its window.
+            var restart = false
+            let displayID = await HostDisplayManager.shared.prepare(for: request, session: session) {
+                // The desktop is moving to another display: the capture can't follow it across.
+                await self.capturer.stop()
+                restart = true
+            }
+            var geometry: ScreenCapturer.Geometry?
+            if restart {
+                do {
+                    geometry = try await self.capturer.start(config: config, displayID: displayID)
+                } catch {
+                    self.queue.async { self.close(reason: "Screen capture failed: \(error.localizedDescription)") }
+                    return
+                }
+            } else {
+                geometry = try? await self.capturer.update(config: config, displayID: displayID)
+            }
+            if let geometry {
                 self.queue.async { self.injector.setDisplayBounds(geometry.bounds) }
             }
             self.captureQueue.async {
@@ -388,15 +429,31 @@ final class HostSession {
                     // Chroma / cursor mode changed even if the size didn't: force a new encoder.
                     self.discardEncoder()
                     if let frame = self.lastFrame { self.submit(frame, captureMicros: Clock.nowMicros(), kind: .still) }
-                } else if info.fps != UInt8(clamping: config.fps) {
-                    // Same picture at a new frame rate: no new encoder, but the viewer should know.
-                    info.fps = UInt8(clamping: config.fps)
-                    self.streamInfoSent = info
-                    self.control.send(.streamInfo(info))
+                    return
+                }
+                // Same picture: no new encoder, but the viewer should know what changed around it — the
+                // frame rate, or the display behind the picture. (A picture of a new size announces
+                // itself with its first frame.)
+                let rateChanged = info.fps != UInt8(clamping: config.fps)
+                info.fps = UInt8(clamping: config.fps)
+                if let g = self.capturer.geometry, g.streamWidth == Int(info.width), g.streamHeight == Int(info.height) {
+                    self.describeDisplay(g, in: &info)
+                }
+                guard info != self.streamInfoSent else { return }
+                self.streamInfoSent = info
+                self.control.send(.streamInfo(info))
+                if rateChanged {
                     self.setBitrateCeiling(stream: HostSession.bitrateCeiling(width: Int(info.width), height: Int(info.height), fps: config.fps))
                 }
             }
         }
+    }
+
+    private func describeDisplay(_ g: ScreenCapturer.Geometry, in info: inout StreamInfo) {
+        info.displayPointsWidth = UInt16(clamping: Int(g.bounds.width))
+        info.displayPointsHeight = UInt16(clamping: Int(g.bounds.height))
+        info.displayRefresh = UInt8(clamping: Int(g.refreshRate.rounded()))
+        info.displayMadeForViewer = g.displayID == HostDisplayManager.currentID
     }
 
     /// Session queue. The encoder cannot keep up with the frames it is being given: go down to the next
@@ -478,7 +535,7 @@ final class HostSession {
                 transport?.sendVideoFrame(frame.payload, keyframe: frame.keyframe)
                 let retry = self.stateLock.withLock { () -> Bool in
                     self.inFlight = max(0, self.inFlight - 1)
-                    self.statFrames += 1
+                    if !frame.still { self.statFrames += 1 }
                     self.statBytes += frame.payload.count
                     self.statEncode.add(frame.encodeMillis)
                     if frame.still {
@@ -505,10 +562,10 @@ final class HostSession {
                 settledStills = 0
             }
             current = fresh
-            let display = capturer.geometry?.bounds.size ?? CGSize(width: width, height: height)
-            let info = StreamInfo(width: UInt16(clamping: width), height: UInt16(clamping: height),
-                                  displayPointsWidth: UInt16(clamping: Int(display.width)), displayPointsHeight: UInt16(clamping: Int(display.height)),
+            var info = StreamInfo(width: UInt16(clamping: width), height: UInt16(clamping: height),
+                                  displayPointsWidth: UInt16(clamping: width), displayPointsHeight: UInt16(clamping: height),
                                   fps: UInt8(clamping: fps), codec: .hevc, chroma444: fresh.chroma444, cursorInVideo: !clientCursor)
+            if let g = capturer.geometry { describeDisplay(g, in: &info) }
             streamInfoSent = info
             control.send(.streamInfo(info))
             Log.info("encoder \(width)x\(height) @\(fps) 4:4:4=\(fresh.chroma444) bitrate=\(startBitrate / 1000) kbps (up to \(min(stateLock.withLock { viewerMaxBitrate }, ceiling) / 1000))")
@@ -686,6 +743,8 @@ final class HostSession {
         }
         let now = Clock.now()
         retryFullFrameRateIfDue(now: now)
+        let geometry = capturer.geometry
+        let madeForViewer = geometry.map { $0.displayID == HostDisplayManager.currentID } ?? false
         stateLock.withLock {
             let dt = now - statWindowStart
             if dt >= 1 {
@@ -695,6 +754,10 @@ final class HostSession {
                 _stats.targetMbps = Double(bitrate.current) / 1e6
                 _stats.width = encoder?.settings.width ?? 0
                 _stats.height = encoder?.settings.height ?? 0
+                if let geometry {
+                    _stats.displayHz = Int(geometry.refreshRate.rounded())
+                    _stats.displayMadeForViewer = madeForViewer
+                }
                 statFrames = 0
                 statBytes = 0
                 statWindowStart = now
@@ -736,7 +799,11 @@ final class HostSession {
             muter.restore()
             micOutput.stop()
             let capturer = capturer
-            Task { await capturer.stop() }
+            let session = id
+            enqueueCaptureWork {
+                await capturer.stop()
+                await HostDisplayManager.shared.release(session: session)
+            }
             captureQueue.async { [self] in
                 discardEncoder()
                 lastFrame = nil

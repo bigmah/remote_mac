@@ -39,15 +39,18 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var scale: CGFloat = 1
     private let videoQueue = DispatchQueue(label: "remotemac.capture.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "remotemac.capture.audio", qos: .userInteractive)
-    private(set) var geometry: Geometry?
+    /// Read from the session's queues while the capture is being changed.
+    private(set) var geometry: Geometry? {
+        get { geometryLock.withLock { _geometry } }
+        set { geometryLock.withLock { _geometry = newValue } }
+    }
+    private let geometryLock = UnfairLock()
+    private var _geometry: Geometry?
     private(set) var config: Config?
 
+    /// `displayID` nil means the main display.
     func start(config: Config, displayID: CGDirectDisplayID? = nil) async throws -> Geometry {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let wanted = displayID ?? CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == wanted }) ?? content.displays.first else {
-            throw NSError(domain: "RemoteMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display available to capture"])
-        }
+        let display = try await findDisplay(displayID)
         self.display = display
         let filter = SCContentFilter(display: display, excludingWindows: [])
         scale = CGFloat(filter.pointPixelScale)
@@ -57,12 +60,37 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await stream.startCapture()
-        self.stream = stream
-        self.config = config
+        // The first frames can arrive before the call below returns: whoever reads the geometry when they
+        // do must already find it.
         let g = makeGeometry(display, streamConfig)
         geometry = g
+        self.stream = stream
+        do {
+            try await stream.startCapture()
+        } catch {
+            self.stream = nil
+            geometry = nil
+            throw error
+        }
+        self.config = config
         return g
+    }
+
+    private func findDisplay(_ displayID: CGDirectDisplayID?) async throws -> SCDisplay {
+        let wanted = displayID ?? CGMainDisplayID()
+        // A display that has only just appeared or changed size can take a moment to be listed as it now is.
+        for attempt in 0..<10 {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            if let display = content.displays.first(where: { $0.displayID == wanted }) {
+                let bounds = CGDisplayBounds(wanted)
+                if attempt == 9 || (display.width == Int(bounds.width) && display.height == Int(bounds.height)) { return display }
+            } else if displayID == nil || attempt == 9 {
+                if let any = content.displays.first { return any }
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw NSError(domain: "RemoteMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display available to capture"])
     }
 
     private func makeGeometry(_ display: SCDisplay, _ streamConfig: SCStreamConfiguration) -> Geometry {
@@ -72,20 +100,44 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         refreshRate: reported > 1 ? reported : 60) // some panels report 0: they run at 60
     }
 
-    /// Change resolution / frame rate / cursor visibility without tearing the stream down.
-    func update(config: Config) async throws -> Geometry {
-        guard let stream, let display else { throw NSError(domain: "RemoteMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Capture is not running"]) }
-        let streamConfig = makeStreamConfiguration(config, display: display)
+    /// Change resolution / frame rate / cursor visibility — or the display being captured, or follow it
+    /// to a new size — without tearing the stream down. `displayID` nil means the main display.
+    func update(config: Config, displayID: CGDirectDisplayID? = nil) async throws -> Geometry {
+        guard let stream, let current = display else { throw NSError(domain: "RemoteMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Capture is not running"]) }
+        let target = try await findDisplay(displayID)
+        let moved = target.displayID != current.displayID || target.width != current.width || target.height != current.height
+        var filter: SCContentFilter?
+        var newScale = scale
+        if moved {
+            let f = SCContentFilter(display: target, excludingWindows: [])
+            filter = f
+            newScale = f.pointPixelScale > 0 ? CGFloat(f.pointPixelScale) : 1
+        }
+        let streamConfig = makeStreamConfiguration(config, display: target, scale: newScale)
         // Nothing to do if the stream would come out exactly the same (no new encoder, no keyframe).
-        if let old = self.config, let g = geometry, old.fps == config.fps, old.showCursor == config.showCursor, old.pixelFormat == config.pixelFormat,
+        if !moved, let old = self.config, let g = geometry, old.fps == config.fps, old.showCursor == config.showCursor, old.pixelFormat == config.pixelFormat,
            g.streamWidth == streamConfig.width, g.streamHeight == streamConfig.height {
             self.config = config
-            return g
+            // The display may have changed in ways that leave the stream alone (its refresh rate).
+            let fresh = makeGeometry(target, streamConfig)
+            geometry = fresh
+            return fresh
         }
-        try await stream.updateConfiguration(streamConfig)
-        self.config = config
-        let g = makeGeometry(display, streamConfig)
+        // Frames in the new shape can arrive before the calls below return: whoever reads the geometry
+        // when they do must already find the new one.
+        let before = (display, scale, geometry)
+        display = target
+        scale = newScale
+        let g = makeGeometry(target, streamConfig)
         geometry = g
+        do {
+            if let filter { try await stream.updateContentFilter(filter) }
+            try await stream.updateConfiguration(streamConfig)
+        } catch {
+            (display, scale, geometry) = before
+            throw error
+        }
+        self.config = config
         return g
     }
 
@@ -95,7 +147,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try? await stream.stopCapture()
     }
 
-    private func makeStreamConfiguration(_ config: Config, display: SCDisplay) -> SCStreamConfiguration {
+    private func makeStreamConfiguration(_ config: Config, display: SCDisplay, scale: CGFloat? = nil) -> SCStreamConfiguration {
+        let scale = scale ?? self.scale
         let pixelWidth = CGFloat(display.width) * scale
         let pixelHeight = CGFloat(display.height) * scale
         // Fit inside the viewer's request; never upscale.
@@ -169,6 +222,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        guard stream === self.stream else { return } // one we stopped ourselves, to start another
         Log.error("screen capture stopped: \(error.localizedDescription)")
         self.stream = nil
         onStopped?(error)
