@@ -113,11 +113,12 @@ if (( notarize )); then
     result="$(xcrun notarytool submit "$upload" --keychain-profile "$profile" --wait --output-format json)" \
         || die "notarytool failed. Did you run 'xcrun notarytool store-credentials $profile ...'? (see the top of this script)"
     rm -f "$upload"
-    status="$(print -r -- "$result" | plutil -extract status raw -o - - 2>/dev/null || true)"
+    # Not "status": zsh reserves that name (it is $?), and assigning to it ends the script.
+    notary_status="$(print -r -- "$result" | plutil -extract status raw -o - - 2>/dev/null || true)"
     id="$(print -r -- "$result" | plutil -extract id raw -o - - 2>/dev/null || true)"
-    if [[ "$status" != Accepted ]]; then
+    if [[ "$notary_status" != Accepted ]]; then
         [[ -n "$id" ]] && xcrun notarytool log "$id" --keychain-profile "$profile" >&2 || true
-        die "Notarization status: ${status:-unknown}"
+        die "Notarization status: ${notary_status:-unknown}"
     fi
     say "Stapling"
     xcrun stapler staple "$app"
