@@ -70,7 +70,7 @@ mkdir -p "$out"
 say "Archiving (this takes a minute)"
 if ! xcodebuild -project RemoteMac.xcodeproj -scheme RemoteMac -configuration Release \
         -derivedDataPath build/DerivedData -archivePath "$archive" \
-        RM_SIGNING=team CURRENT_PROJECT_VERSION="$build_number" -allowProvisioningUpdates archive >"$log" 2>&1; then
+        RM_SIGNING=team CURRENT_PROJECT_VERSION="$build_number" -allowProvisioningUpdates -allowProvisioningDeviceRegistration archive >"$log" 2>&1; then
     grep -E "error:|\*\* ARCHIVE" "$log" | tail -n 30 >&2
     die "Archive failed; full log in $log"
 fi
