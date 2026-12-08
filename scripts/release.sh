@@ -55,7 +55,6 @@ settings="$(xcodebuild -project RemoteMac.xcodeproj -target RemoteMac -configura
 team="$(print -r -- "$settings" | awk '$1 == "DEVELOPMENT_TEAM" { print $3; exit }')"
 bundle="$(print -r -- "$settings" | awk '$1 == "PRODUCT_BUNDLE_IDENTIFIER" { print $3; exit }')"
 [[ -n "$team" ]] || die "No RM_TEAM set in Config/Local.xcconfig."
-[[ "$team" != ABTR54GY4X ]] || die "RM_TEAM is still the upstream author's team. Set your own in Config/Local.xcconfig."
 [[ "$bundle" != com.remotemac.app ]] || die "Set RM_BUNDLE_ID to an identifier of your own in Config/Local.xcconfig."
 # A new build number every release: macOS only replaces an installed camera extension with a newer one.
 build_number="$(date -u +%Y%m%d%H%M)"
