@@ -86,7 +86,10 @@ private struct MenuBarContent: View {
 /// are left alone — or this Mac's own; default: automatic), REMOTEMAC_SWITCH_DISPLAY=matched|own (change that
 /// choice half way), REMOTEMAC_RESIZE=WxH (resize the window half way),
 /// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
-/// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission).
+/// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission),
+/// REMOTEMAC_JITTER=ms, REMOTEMAC_LOSS=percent, REMOTEMAC_STALL=ms (make the network between the two halves
+/// behave like Wi-Fi: packets held up by a random time up to so many milliseconds, lost, or all stopped for
+/// so long every 2.5 s).
 final class SelfTest {
     private let seconds: Double
     private let port: UInt16
@@ -146,6 +149,12 @@ final class SelfTest {
         if testMic { settings.micMode = .on }
         let session = ViewerSession(target: .address(host: "127.0.0.1", port: port), accessKey: key, settings: settings)
         session.assumeHostDevices = testMic
+        let jitter = env["REMOTEMAC_JITTER"].flatMap { Double($0) } ?? 0, loss = env["REMOTEMAC_LOSS"].flatMap { Double($0) } ?? 0
+        let stall = env["REMOTEMAC_STALL"].flatMap { Double($0) } ?? 0
+        if jitter > 0 || loss > 0 || stall > 0 {
+            session.impairment = ImpairedLink.Impairment(lossRate: loss / 100, jitter: jitter / 1000, stall: stall / 1000)
+            print(String(format: "selftest: the network is made worse: up to %.0f ms of jitter, %.1f%% loss, a %.0f ms stall every 2.5 s", jitter, loss, stall))
+        }
         self.session = session
 
         // A real window, so frames go all the way to the display layer.
@@ -195,13 +204,14 @@ final class SelfTest {
             self.animateMadeDisplay()
             if s.streamInfo?.displayMadeForViewer == true { self.sawMadeDisplay = true }
             let display = s.streamInfo.map { "\($0.displayMadeForViewer ? "made to fit" : "own") \($0.displayPointsWidth)x\($0.displayPointsHeight)pt \($0.displayRefresh)Hz" } ?? "?"
-            print(String(format: "selftest viewer: state=%@ %dx%d%@ @%d fps=%.0f latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms smoothing=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d display=%@",
-                         "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", Int(s.streamInfo?.fps ?? 0), s.stats.fps, s.stats.latencyMs, s.stats.latencyP95Ms,
+            print(String(format: "selftest viewer: state=%@ %dx%d%@ @%d on glass=%.0f fps (received %.0f, skipped %d, hitches %d, glass %.0f Hz) latency=%.1fms (p95 %.1f) spacing p95=%.1fms max=%.1fms waited=%.1fms decode=%.1fms %.1fMbps rtt=%.2fms repaired=%d keyreq=%d audio=%d display=%@",
+                         "\(s.state)", s.stats.width, s.stats.height, s.stats.chroma444 ? " 4:4:4" : "", Int(s.streamInfo?.fps ?? 0), s.stats.fps, s.stats.receivedFPS, s.stats.skipped, s.stats.hitches,
+                         s.stats.displayHz, s.stats.latencyMs, s.stats.latencyP95Ms,
                          s.stats.frameIntervalP95Ms, s.stats.frameIntervalMaxMs, s.stats.playoutDelayMs, s.stats.decodeMs, s.stats.bitrateMbps, s.stats.rttMs,
                          s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets, display))
             if let h = self.server.currentStats {
-                print(String(format: "selftest host:   %dx%d fps=%.0f encode=%.1fms bitrate=%.1f/%.0fMbps  mic packets=%d peak=%.3f (viewer mic live=%@)",
-                             h.width, h.height, h.fps, h.encodeMs, h.bitrateMbps, h.targetMbps, h.micPackets, h.micPeak, "\(s.micLive)"))
+                print(String(format: "selftest host:   %dx%d captured=%.0f sent=%.0f lost=%.0f fps encode=%.1fms bitrate=%.1f/%.0fMbps  mic packets=%d peak=%.3f (viewer mic live=%@)",
+                             h.width, h.height, h.capturedFPS, h.fps, h.lostFPS, h.encodeMs, h.bitrateMbps, h.targetMbps, h.micPackets, h.micPeak, "\(s.micLive)"))
                 self.micPackets = h.micPackets
                 self.micPeak = max(self.micPeak, h.micPeak)
             }
@@ -289,8 +299,9 @@ final class SelfTest {
             let latencyP95 = steady.map(\.latencyP95Ms).max() ?? 0
             let pacing = steady.map(\.frameIntervalP95Ms).sorted()[steady.count / 2]
             let worstGap = steady.map(\.frameIntervalMaxMs).max() ?? 0
-            print(String(format: "selftest summary: %d s steady, mean %.1f fps, latency median %.1f ms / worst p95 %.1f ms, frame spacing p95 %.1f ms / worst %.1f ms, audio packets %d, input: %@",
-                         steady.count, fps, latency, latencyP95, pacing, worstGap, steady.last?.audioPackets ?? 0, inputResult))
+            let hitches = steady.map(\.hitches).reduce(0, +), skipped = steady.map(\.skipped).reduce(0, +)
+            print(String(format: "selftest summary: %d s steady, mean %.1f fps on the glass, %d hitches, %d frames skipped, latency to the glass median %.1f ms / worst p95 %.1f ms, frame spacing p95 %.1f ms / worst %.1f ms, audio packets %d, input: %@",
+                         steady.count, fps, hitches, skipped, latency, latencyP95, pacing, worstGap, steady.last?.audioPackets ?? 0, inputResult))
             if (steady.last?.audioPackets ?? 0) == 0 { failures.append("no system audio arrived") }
             if wantsMadeDisplay, !sawMadeDisplay { failures.append("the stream never came from a display made for the viewer") }
             if testMic {

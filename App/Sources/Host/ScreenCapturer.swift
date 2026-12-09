@@ -47,6 +47,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let geometryLock = UnfairLock()
     private var _geometry: Geometry?
     private(set) var config: Config?
+    private var appliedInterval = CMTime.invalid
 
     /// `displayID` nil means the main display.
     func start(config: Config, displayID: CGDirectDisplayID? = nil) async throws -> Geometry {
@@ -73,6 +74,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             throw error
         }
         self.config = config
+        appliedInterval = streamConfig.minimumFrameInterval
         return g
     }
 
@@ -94,10 +96,32 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func makeGeometry(_ display: SCDisplay, _ streamConfig: SCStreamConfiguration) -> Geometry {
-        let reported = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate ?? 0
-        return Geometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID),
-                        streamWidth: streamConfig.width, streamHeight: streamConfig.height,
-                        refreshRate: reported > 1 ? reported : 60) // some panels report 0: they run at 60
+        Geometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID),
+                 streamWidth: streamConfig.width, streamHeight: streamConfig.height, refreshRate: ScreenCapturer.refreshRate(of: display.displayID))
+    }
+
+    static func refreshRate(of display: CGDirectDisplayID) -> Double {
+        let reported = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+        return reported > 1 ? reported : 60 // some panels report 0: they run at 60
+    }
+
+    /// The least time the system is to leave between two frames, which is how a frame rate is asked for.
+    ///
+    /// When every refresh of the display is wanted, the limit is half a refresh, so that nothing the
+    /// display does can count as "too soon": a limit of just under one refresh leaves it to the system
+    /// to drop a frame whenever two refreshes come a little close together, which a display made in
+    /// software has every reason to do.
+    ///
+    /// When fewer are wanted, it is slightly less than the period asked for. The system's rule is not a
+    /// plain "no sooner than": an exact 1/60 s on a 120 Hz display gives an uneven 16.7 / 25 ms cadence
+    /// (visible judder), and a limit well under the period lets extra frames through (13.3 ms gives 71
+    /// frames a second, not 60); with about 8% of slack every second refresh passes, evenly.
+    static func minimumFrameInterval(fps: Int, refreshRate: Double) -> CMTime {
+        let fps = max(fps, 1)
+        if Double(fps) >= refreshRate * 0.95, refreshRate > 1 {
+            return CMTime(value: CMTimeValue((500_000 / refreshRate).rounded()), timescale: 1_000_000)
+        }
+        return CMTime(value: 100, timescale: CMTimeScale(fps * 108))
     }
 
     /// Change resolution / frame rate / cursor visibility — or the display being captured, or follow it
@@ -116,7 +140,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let streamConfig = makeStreamConfiguration(config, display: target, scale: newScale)
         // Nothing to do if the stream would come out exactly the same (no new encoder, no keyframe).
         if !moved, let old = self.config, let g = geometry, old.fps == config.fps, old.showCursor == config.showCursor, old.pixelFormat == config.pixelFormat,
-           g.streamWidth == streamConfig.width, g.streamHeight == streamConfig.height {
+           g.streamWidth == streamConfig.width, g.streamHeight == streamConfig.height, streamConfig.minimumFrameInterval == appliedInterval {
             self.config = config
             // The display may have changed in ways that leave the stream alone (its refresh rate).
             let fresh = makeGeometry(target, streamConfig)
@@ -138,6 +162,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             throw error
         }
         self.config = config
+        appliedInterval = streamConfig.minimumFrameInterval
         return g
     }
 
@@ -156,10 +181,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let c = SCStreamConfiguration()
         c.width = max(2, Int((pixelWidth * fit / 2).rounded()) * 2)
         c.height = max(2, Int((pixelHeight * fit / 2).rounded()) * 2)
-        // Ask for slightly less than one frame period. The system drops any frame that arrives even a hair
-        // early, so an exact 1/60 s on a 120 Hz display gives an uneven 16.7 / 25 ms cadence (visible judder);
-        // with ~8% slack every second refresh passes and the spacing is even.
-        c.minimumFrameInterval = CMTime(value: 100, timescale: CMTimeScale(max(1, config.fps) * 108))
+        c.minimumFrameInterval = ScreenCapturer.minimumFrameInterval(fps: config.fps, refreshRate: ScreenCapturer.refreshRate(of: display.displayID))
         c.pixelFormat = config.pixelFormat
         c.colorSpaceName = CGColorSpace.sRGB
         c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2

@@ -168,11 +168,20 @@ private struct StatsHUD: View {
         return text
     }
 
+    /// Where frames went missing, if anywhere, read from the host's end to this one.
+    private var hostLine: String? {
+        guard let host = stats.host else { return nil }
+        return String(format: "other Mac: screen changed %.0f×/s  sent %.0f  lost in encoder %.0f  encode %.1f ms  stutters of its own %.0f",
+                      host.capturedFPS, host.sentFPS, host.lostFPS, host.encodeMs, host.captureGaps)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(String(format: "%d×%d%@  %.0f fps", stats.width, stats.height, stats.chroma444 ? " 4:4:4" : "", stats.fps) + source)
-            Text(String(format: "latency %.0f ms (p95 %.0f)  of which smoothing %.1f ms  decode %.1f ms", stats.latencyMs, stats.latencyP95Ms, stats.playoutDelayMs, stats.decodeMs))
+            Text(String(format: "%d×%d%@  %.0f fps on screen", stats.width, stats.height, stats.chroma444 ? " 4:4:4" : "", stats.fps) + source)
+            if let hostLine { Text(hostLine) }
+            Text(String(format: "here: received %.0f  shown %.0f  skipped %d  hitches %d  ·  this display %.0f Hz", stats.receivedFPS, stats.fps, stats.skipped, stats.hitches, stats.displayHz))
             Text(String(format: "frame spacing p95 %.1f ms  worst %.1f ms", stats.frameIntervalP95Ms, stats.frameIntervalMaxMs))
+            Text(String(format: "latency %.0f ms (p95 %.0f) to the glass  of which waiting for a refresh %.1f ms  decode %.1f ms", stats.latencyMs, stats.latencyP95Ms, stats.playoutDelayMs, stats.decodeMs))
             Text(String(format: "%.1f Mbps  rtt %.1f ms  repaired %d  keyframes %d", stats.bitrateMbps, stats.rttMs, stats.lostPackets, stats.keyframeRequests))
         }
         .font(.system(size: 11, design: .monospaced))

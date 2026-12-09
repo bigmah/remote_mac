@@ -307,6 +307,58 @@ final class MediaTransportTests: XCTestCase {
     }
 }
 
+final class ImpairedLinkTests: XCTestCase {
+    /// What it holds back still arrives, all of it and in the order it was sent — unevenly, as over Wi-Fi.
+    func testJitterDelaysWithoutReorderingOrLosing() {
+        let qa = DispatchQueue(label: "t.a"), qb = DispatchQueue(label: "t.b")
+        let pair = LoopbackLink.pair(queueA: qa, queueB: qb)
+        let impaired = ImpairedLink(pair.b, queue: qb, impairment: .init(jitter: 0.004, stall: 0.03, stallEvery: 0.1))
+        let lock = NSLock()
+        var received: [(index: UInt8, at: Double)] = []
+        let done = expectation(description: "all arrive")
+        impaired.onReceive = { datagram in
+            lock.lock()
+            received.append((datagram[0], Clock.now()))
+            let n = received.count
+            lock.unlock()
+            if n == 200 { done.fulfill() }
+        }
+        let start = Clock.now()
+        for i in 0..<200 {
+            pair.a.send([Data([UInt8(i)])])
+            usleep(1000)
+        }
+        wait(for: [done], timeout: 5)
+        lock.lock()
+        defer { lock.unlock() }
+        XCTAssertEqual(received.map(\.index), (0..<200).map { UInt8($0) })
+        // Sent a millisecond apart; a stall shows as a silence several times that, followed by a rush.
+        let gaps = zip(received, received.dropFirst()).map { $1.at - $0.at }
+        XCTAssertGreaterThan(gaps.max() ?? 0, 0.015)
+        XCTAssertLessThan((received.last?.at ?? 0) - start, 1.0)
+    }
+
+    func testLossDropsAboutTheShareAsked() {
+        let qa = DispatchQueue(label: "t.a"), qb = DispatchQueue(label: "t.b")
+        let pair = LoopbackLink.pair(queueA: qa, queueB: qb)
+        let impaired = ImpairedLink(pair.b, queue: qb, impairment: .init(lossRate: 0.2))
+        let lock = NSLock()
+        var count = 0
+        impaired.onReceive = { _ in
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+        pair.a.send((0..<2000).map { Data([UInt8($0 & 0xFF)]) })
+        qb.sync {} // everything sent has been delivered (or dropped) by the time this returns
+        qb.sync {}
+        lock.lock()
+        defer { lock.unlock() }
+        XCTAssertGreaterThan(count, 1450)
+        XCTAssertLessThan(count, 1750)
+    }
+}
+
 final class ControlChannelTests: XCTestCase {
     /// Full handshake over real loopback TCP: greeting exchange, key derivation, sealed hello/welcome.
     private func handshake(hostKey: String, clientKey: String) -> (clientResult: Result<Welcome, ControlChannel.CloseReason>, hostSawHello: Bool) {

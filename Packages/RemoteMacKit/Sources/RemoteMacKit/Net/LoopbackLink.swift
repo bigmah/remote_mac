@@ -70,3 +70,100 @@ public final class LoopbackLink: DatagramLink {
 
     public func close() { closed = true }
 }
+
+/// A real link made to behave like a worse one: what arrives over it is held back, dropped or stalled
+/// first. Lets the whole app be tried against Wi-Fi-like conditions on one Mac, where the network
+/// between host and viewer is otherwise perfect.
+public final class ImpairedLink: DatagramLink {
+    public struct Impairment {
+        /// The chance that an arriving datagram is lost (0…1).
+        public var lossRate: Double
+        /// Each arriving datagram is held up by a random time up to this (seconds), without overtaking
+        /// the one before it — so a frame's packets bunch up and frames arrive unevenly, as over Wi-Fi.
+        public var jitter: Double
+        /// Every `stallEvery` seconds nothing arrives for `stall` seconds, then everything at once.
+        public var stall: Double
+        public var stallEvery: Double
+        public init(lossRate: Double = 0, jitter: Double = 0, stall: Double = 0, stallEvery: Double = 2.5) {
+            self.lossRate = lossRate
+            self.jitter = jitter
+            self.stall = stall
+            self.stallEvery = stallEvery
+        }
+    }
+
+    public var onReceive: ((Data) -> Void)?
+    private let link: DatagramLink
+    private let queue: DispatchQueue
+    private let impairment: Impairment
+    private var rng = SystemRandomNumberGenerator()
+    private var lastDelivery: Double = 0
+    private var stalledUntil: Double = 0
+    private var nextStall: Double = 0
+    private var closed = false
+    /// Held back, in the order they arrived (their times never decrease); `head` is the next to go.
+    private var held: [(at: Double, datagram: Data)] = []
+    private var head = 0
+    private var releaseScheduled = false
+
+    /// `queue` is the one the wrapped link delivers on (the transport's).
+    public init(_ link: DatagramLink, queue: DispatchQueue, impairment: Impairment) {
+        self.link = link
+        self.queue = queue
+        self.impairment = impairment
+        link.onReceive = { [weak self] datagram in self?.arrived(datagram) }
+    }
+
+    public func send(_ datagrams: [Data]) { link.send(datagrams) }
+
+    public func close() {
+        closed = true
+        link.close()
+    }
+
+    private func arrived(_ datagram: Data) {
+        guard !closed else { return }
+        if impairment.lossRate > 0, Double.random(in: 0..<1, using: &rng) < impairment.lossRate { return }
+        let now = Clock.now()
+        if impairment.stall > 0, now >= nextStall {
+            if nextStall > 0 { stalledUntil = now + impairment.stall }
+            nextStall = now + impairment.stallEvery
+        }
+        var at = now + (impairment.jitter > 0 ? Double.random(in: 0..<impairment.jitter, using: &rng) : 0)
+        at = max(at, stalledUntil, lastDelivery) // never before the one ahead of it: nothing overtakes
+        lastDelivery = at
+        if head == held.count, at <= now {
+            onReceive?(datagram)
+            return
+        }
+        held.append((at, datagram))
+        scheduleRelease(now: now)
+    }
+
+    /// Timers that are due microseconds apart may fire in either order, so there is one timer at a time,
+    /// for the datagram at the front, and whatever is due goes out in the order it came in.
+    private func scheduleRelease(now: Double) {
+        guard !releaseScheduled, head < held.count else { return }
+        releaseScheduled = true
+        queue.asyncAfter(deadline: .now() + max(0, held[head].at - now)) { [weak self] in self?.release() }
+    }
+
+    private func release() {
+        releaseScheduled = false
+        guard !closed else { return }
+        let now = Clock.now()
+        while head < held.count, held[head].at <= now + 0.0001 {
+            let datagram = held[head].datagram
+            head += 1
+            onReceive?(datagram)
+        }
+        if head == held.count {
+            held.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head > 1024 {
+            held.removeFirst(head)
+            head = 0
+        }
+        scheduleRelease(now: Clock.now())
+    }
+}

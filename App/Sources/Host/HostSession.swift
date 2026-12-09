@@ -18,6 +18,9 @@ struct HostSessionStats {
     /// Frames of the screen changing. Passes that only sharpen a still picture are not counted: they
     /// say nothing about how smoothly anything moves.
     var fps: Double = 0
+    /// Frames the screen capture delivered, and those of them that never made it through the encoder.
+    var capturedFPS: Double = 0
+    var lostFPS: Double = 0
     var bitrateMbps: Double = 0
     var targetMbps: Double = 0
     var encodeMs: Double = 0
@@ -135,8 +138,12 @@ final class HostSession {
     private var uplinkCamera = false
     private var uplinkMic = false
 
-    // Stats.
+    // Stats (guarded by stateLock).
     private var statFrames = 0
+    private var statCaptured = 0
+    private var statLost = 0
+    private var statGaps = 0
+    private var captureSpacing: Double = 0 // captureQueue: seconds between the last two captured frames
     private var statBytes = 0
     private var statEncode = RollingStat(capacity: 120)
     private var statWindowStart = Clock.now()
@@ -506,7 +513,19 @@ final class HostSession {
         let now = Clock.now()
         if kind == .captured {
             // If the frame before this one is still waiting for the encoder, it never will go in: it is lost.
-            governorTick(now: now, lost: stateLock.withLock { skippedNewest })
+            let lost = stateLock.withLock { skippedNewest }
+            governorTick(now: now, lost: lost)
+            // The screen was changing on every frame and then missed a beat: the host's own display (or
+            // the capture) stuttered, which no amount of care further along can undo.
+            let spacing = lastFrameMicros > 0 ? Double(captureMicros &- lastFrameMicros) / 1e6 : 0
+            let interval = 1 / max(1, min(Double(stateLock.withLock { streamFPS }), capturer.geometry?.refreshRate ?? 60))
+            let gap = captureSpacing > 0 && captureSpacing < interval * 1.4 && spacing > interval * 1.7 && spacing < 0.05
+            captureSpacing = spacing
+            stateLock.withLock {
+                statCaptured += 1
+                if lost { statLost += 1 }
+                if gap { statGaps += 1 }
+            }
             lastFrame = buffer
             lastFrameMicros = captureMicros
             lastMotion = now
@@ -552,6 +571,7 @@ final class HostSession {
                 guard let self else { return }
                 let retry = self.stateLock.withLock { () -> Bool in
                     self.inFlight = max(0, self.inFlight - 1)
+                    self.statLost += 1
                     return self.skippedNewest
                 }
                 if retry { self.captureQueue.async { self.retrySkipped() } }
@@ -745,10 +765,20 @@ final class HostSession {
         retryFullFrameRateIfDue(now: now)
         let geometry = capturer.geometry
         let madeForViewer = geometry.map { $0.displayID == HostDisplayManager.currentID } ?? false
-        stateLock.withLock {
+        let report: HostReport? = stateLock.withLock {
             let dt = now - statWindowStart
-            if dt >= 1 {
+            guard dt >= 1 else { return nil }
+            defer {
+                statCaptured = 0
+                statLost = 0
+                statGaps = 0
+            }
+            let report = HostReport(capturedFPS: Float(Double(statCaptured) / dt), sentFPS: Float(Double(statFrames) / dt), lostFPS: Float(Double(statLost) / dt),
+                                    encodeMs: Float(statEncode.percentile(0.5)), captureGaps: Float(Double(statGaps) / dt))
+            do {
                 _stats.fps = Double(statFrames) / dt
+                _stats.capturedFPS = Double(statCaptured) / dt
+                _stats.lostFPS = Double(statLost) / dt
                 _stats.bitrateMbps = Double(statBytes) * 8 / dt / 1e6
                 _stats.encodeMs = statEncode.percentile(0.5)
                 _stats.targetMbps = Double(bitrate.current) / 1e6
@@ -762,7 +792,9 @@ final class HostSession {
                 statBytes = 0
                 statWindowStart = now
             }
+            return report
         }
+        if let report { control.send(.hostReport(report)) }
         // Tell the viewer when an app here opens (or closes) the virtual camera / microphone,
         // so it can switch its real devices on only while they are wanted.
         let demand = (camera: VirtualCameraFeeder.isInUse, mic: VirtualMic.isInUse)

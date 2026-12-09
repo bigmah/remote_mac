@@ -127,22 +127,52 @@ public API: if a future macOS takes it away, or anything about it fails, the hos
 * Input, cursor shape and clipboard use a separate TCP channel. Everything is encrypted (AES-GCM, keys
   derived from the access key).
 * The pointer is drawn by the viewer, so it moves with no network delay.
-* *Smooth motion* shows each frame at its capture time plus a small constant measured from the network's
-  actual jitter, so motion keeps the host's exact cadence. Isolated updates — a keystroke echo — skip it.
+* The viewer puts frames on the screen by appointment. Once per refresh the window server composes the
+  screen from whatever it has been handed by then; frames handed over as they come off the network fall
+  on either side of that moment at random, so two land in one refresh (the first is never seen) and none
+  in the next (the frame before is shown twice). That is what stutter at "120 fps" is. Instead a
+  real-time thread wakes 1.5 ms before every refresh of the display the window is on and hands over
+  exactly one frame: the one whose turn it is.
+* Whose turn it is, is *Smooth motion*: each frame is due at its capture time plus a constant, so motion
+  keeps the host's cadence whatever the network did to the spacing. The constant is the least that has
+  every frame arrive in time for its refresh. It is measured, not assumed: it grows by a refresh when
+  frames start missing theirs, shrinks when there is a whole refresh to spare, and is nudged so that
+  frames fall due half way between two refreshes rather than on top of one. A frame that misses its
+  refresh anyway (a stall) is skipped if a newer one is due — a stall is never played back in slow
+  motion. Isolated updates — a keystroke echo — and the passes that sharpen a still picture are not held
+  at all. With the option off, each refresh shows the newest frame that has arrived.
 * Sound uses 5 ms packets and a small adaptive buffer. Echo cancellation runs on the viewer while its
   microphone is live.
 
-Measured on one MacBook Pro (M4 Pro, 120 Hz display) streaming to itself, capture to screen:
+Measured on one MacBook Pro (M4 Pro, 120 Hz display) streaming to itself, from the screen being
+captured to the picture being lit on the glass:
 
-| Picture | Frame rate | Between frames (p95) | Latency (median) |
-| --- | --- | --- | --- |
-| 2558×1654 | 119.9 fps | 8.3 ms | 12 ms |
-| 3104×2006 | 117.8 fps | 8.3 ms | 15 ms |
-| 3202×2070 | 119.9 fps | 8.3 ms | 16 ms |
-| 2558×1654, 60 fps chosen | 60.1 fps | 16.7 ms | 10 ms |
+| Picture | On the glass | Between frames (p95) | Shown unevenly | Latency (median) |
+| --- | --- | --- | --- | --- |
+| 2558×1654 | 120.0 fps | 8.3 ms | 1 frame in 10 s | 33 ms |
+| 3104×2006 | 120.0 fps | 8.3 ms | none | 33 ms |
+| 2558×1654, 60 fps chosen | 60.0 fps | 16.7 ms | none | 33 ms |
+| A display made to fit, 2560×1600 | 119.8 fps | 8.3 ms | none | 33 ms |
 
-The same Mac streaming a display made to fit the viewer's window (nothing else on it but a moving test
-pattern): 2560×1600 at 120.0 fps with 8 ms median latency, 3400×1960 at 120 fps with 10–15 ms.
+About 18 ms of that is the display's and cannot be had back: a frame handed over just before one
+refresh is composed during the next and lit at the one after. (Earlier versions reported latency up to
+the hand-over, which is why they said 12 ms for the first row.) The rest is capture, 7–12 ms of
+encoding, 2 ms of decoding, and the wait for the frame's refresh. With host and viewer on one display
+the total comes out as a whole number of refreshes: four.
+
+The same, with the network between the two halves made to behave like Wi-Fi (`REMOTEMAC_JITTER` and
+friends, below) — 2558×1654 at 120 fps, ten seconds each:
+
+| Network | Smooth motion | On the glass | Shown unevenly | Never shown | Latency |
+| --- | --- | --- | --- | --- | --- |
+| Packets up to 5 ms late | on | 119.8 fps | 0.2 a second | 0.2 a second | 32 ms |
+| | off | 116.6 fps | 4.8 a second | 3.3 a second | 32 ms |
+| Up to 8 ms late, 1% lost, a 60 ms stall every 2.5 s | on | 116.3 fps | 1.3 a second | 3.6 a second | 49 ms |
+| | off | 105.0 fps | 11.7 a second | 15.1 a second | 32 ms |
+
+In the last case smooth motion has settled on waiting two refreshes longer, which is what it takes for
+a lost packet to be sent again in time; the frames never shown are the ones that arrived in a heap after
+each stall.
 
 Over Wi-Fi expect that plus the network's latency. The hardware encoder sets the limit: it needs about
 5 ms for a 2560×1440 frame and 10 ms for 3456×2234, and tops out near 110 frames a second at that size
@@ -150,13 +180,23 @@ Over Wi-Fi expect that plus the network's latency. The hardware encoder sets the
 native resolution and anything a little smaller at 120. HEVC is the faster of the two codecs here: H.264
 manages 62 frames a second at 3840×2160.
 
-The host's window and the statistics overlay count frames of the screen changing. The passes that
-sharpen a still picture (about 33 a second, for a second or so after the screen stops moving) are not
-counted: they used to make a nearly idle screen read as "30–40 fps".
+The statistics overlay describes what is on the glass, not what was queued for it: frames a second
+actually shown, frames received, frames skipped (a newer one was due at the same refresh), hitches
+(frames that went up further apart, or closer together, than they were captured — the thing the eye
+sees), and the latency from capture to glass. When a frame reaches the glass is worked out from the
+refresh it was handed over before, not observed: the layer that gets it there two refreshes sooner than
+any other does not report back. A second line is the host's own account, sent once a second: how often
+its screen changed, how many of those frames it sent, how many it lost because the encoder was busy, and
+how often its own display missed a beat. If the picture is not smooth, the two lines say which end to
+look at.
+
+The host's window and the overlay count frames of the screen changing. The passes that sharpen a still
+picture (about 33 a second, for a second or so after the screen stops moving) are not counted: they used
+to make a nearly idle screen read as "30–40 fps".
 
 ## Tests
 
-    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, playout (56 tests)
+    cd Packages/RemoteMacKit && swift test     # protocol, transport, jitter buffer, frame pacing (59 tests)
     scripts/selftest.sh 10                     # real capture → encode → UDP → decode → display, in one process
     scripts/test-driver.sh                     # loads the audio driver in a harness (ASan/UBSan) and exercises it
 
@@ -167,7 +207,10 @@ environment: `REMOTEMAC_FPS=60`, `REMOTEMAC_QUALITY=fast|balanced|sharp`, `REMOT
 Accessibility), `REMOTEMAC_TEST_MIC=1` (sends the microphone through the uplink), `REMOTEMAC_LOG=1`,
 `REMOTEMAC_DISPLAY=matched|own` (stream a display made to fit the test window, or this Mac's own),
 `REMOTEMAC_SWITCH_DISPLAY=matched|own` (change that half way), `REMOTEMAC_RESIZE=1700x980` (resize the
-window half way). In the self-test a display made to fit sits beside this Mac's screens, which are left
+window half way), `REMOTEMAC_JITTER=5` (hold each arriving packet up by a random time of up to so many
+milliseconds), `REMOTEMAC_LOSS=1` (lose that percentage of them), `REMOTEMAC_STALL=60` (let nothing
+through for so many milliseconds every 2.5 s) — one Mac's network to itself is perfect, and a perfect
+network hides exactly the problems worth testing for. In the self-test a display made to fit sits beside this Mac's screens, which are left
 alone, rather than taking the desktop over as it does on a host.
 
 `swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 10 --loss 0.02 --udp` (in

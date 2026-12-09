@@ -73,7 +73,7 @@ final class AppModel: ObservableObject {
     static let shared = AppModel()
 
     private static let savedKeyService = "com.remotemac.app.saved-hosts"
-    private static let pictureDefaultsVersion = 2
+    private static let pictureDefaultsVersion = 3
     private let defaults = UserDefaults.standard
 
     // MARK: Hosting
@@ -136,10 +136,15 @@ final class AppModel: ObservableObject {
         // The picture defaults changed (native resolution, automatic frame rate, a higher bitrate ceiling).
         // Earlier versions saved every setting whenever any one changed, so a stored value is as likely
         // the old default as a choice: take the new defaults once.
-        if defaults.integer(forKey: "pictureDefaults") < AppModel.pictureDefaultsVersion {
+        let stored = defaults.integer(forKey: "pictureDefaults")
+        if stored < 2 {
             for key in ["quality", "maxFPS", "maxBitrateMbps"] { defaults.removeObject(forKey: key) }
-            defaults.set(AppModel.pictureDefaultsVersion, forKey: "pictureDefaults")
         }
+        // Smooth motion is a different thing now: frames are locked to the display's refreshes, where they
+        // used to be handed over on a timer that the display then rounded as it pleased. Having switched the
+        // old one off says nothing about wanting this one off, and without it motion over Wi-Fi judders.
+        if stored < 3 { defaults.removeObject(forKey: "smoothPlayout") }
+        if stored < AppModel.pictureDefaultsVersion { defaults.set(AppModel.pictureDefaultsVersion, forKey: "pictureDefaults") }
         var v = ViewerSettings()
         v.quality = StreamQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? v.quality
         v.maxFPS = defaults.object(forKey: "maxFPS") as? Int ?? v.maxFPS

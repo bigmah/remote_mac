@@ -217,6 +217,30 @@ public struct ReceiverReport: Equatable {
     }
 }
 
+/// What the host's end of the stream did over the last second, for the viewer's statistics: when the
+/// picture is not as smooth as it should be, this says whether the frames were never there to send.
+public struct HostReport: Equatable {
+    /// Frames the screen capture delivered: how often the picture on the host actually changed, up to
+    /// the stream's frame rate.
+    public var capturedFPS: Float
+    /// Frames that were encoded and sent.
+    public var sentFPS: Float
+    /// Frames captured but never sent: the encoder was still busy with earlier ones, or dropped them.
+    public var lostFPS: Float
+    /// Median time a frame spent in the encoder.
+    public var encodeMs: Float
+    /// Captured frames that came a refresh or more later than the one before had led to expect, while
+    /// the screen was changing on every refresh: the host's own display stuttering.
+    public var captureGaps: Float
+    public init(capturedFPS: Float, sentFPS: Float, lostFPS: Float, encodeMs: Float, captureGaps: Float) {
+        self.capturedFPS = capturedFPS
+        self.sentFPS = sentFPS
+        self.lostFPS = lostFPS
+        self.encodeMs = encodeMs
+        self.captureGaps = captureGaps
+    }
+}
+
 // MARK: - Control messages
 
 public enum ControlMessage: Equatable {
@@ -237,6 +261,9 @@ public enum ControlMessage: Equatable {
     case receiverReport(ReceiverReport)
     case clipboard(String)
     case bye(reason: String)
+    /// Host tells the viewer how its end of the stream is doing (about once a second). A viewer from
+    /// before this existed ignores it, like any message it does not know.
+    case hostReport(HostReport)
 
     public func encoded() -> Data {
         var w = ByteWriter(capacity: 64)
@@ -273,6 +300,8 @@ public enum ControlMessage: Equatable {
             w.u8(13); w.blob(Data(s.utf8))
         case let .bye(reason):
             w.u8(14); w.string(reason)
+        case let .hostReport(h):
+            w.u8(15); w.f32(h.capturedFPS); w.f32(h.sentFPS); w.f32(h.lostFPS); w.f32(h.encodeMs); w.f32(h.captureGaps)
         }
         return w.data
     }
@@ -318,6 +347,8 @@ public enum ControlMessage: Equatable {
             self = .clipboard(String(decoding: try r.blob(), as: UTF8.self))
         case 14:
             self = .bye(reason: try r.string())
+        case 15:
+            self = .hostReport(HostReport(capturedFPS: try r.f32(), sentFPS: try r.f32(), lostFPS: try r.f32(), encodeMs: try r.f32(), captureGaps: try r.f32()))
         default:
             throw WireError.unknownType
         }

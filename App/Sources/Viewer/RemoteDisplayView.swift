@@ -16,6 +16,17 @@ enum SystemKeyMode: String, CaseIterable, Identifiable {
 }
 
 /// Shows the remote screen and turns local mouse / keyboard activity into input for the host.
+/// What the view's display link calls on every refresh. (A link holds on to its target; this way it
+/// holds on to nothing that matters.)
+private final class RefreshTarget: NSObject {
+    private weak var session: ViewerSession?
+    init(_ session: ViewerSession) { self.session = session }
+
+    @objc func refreshed(_ link: CADisplayLink) {
+        session?.displayRefreshed(timestamp: link.timestamp, target: link.targetTimestamp)
+    }
+}
+
 final class RemoteDisplayView: NSView {
     private let session: ViewerSession
     private var videoRect = CGRect.zero
@@ -30,6 +41,7 @@ final class RemoteDisplayView: NSView {
     private var didConnect = false
     private var modifierFlags: NSEvent.ModifierFlags = []
     private var systemKeyTap: SystemKeyTap?
+    private var refreshLink: CADisplayLink?
     var systemKeyMode: SystemKeyMode = .fullScreenOnly { didSet { updateSystemKeyTap() } }
 
     private static let transparentCursor: NSCursor = {
@@ -73,6 +85,7 @@ final class RemoteDisplayView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        refreshLink?.invalidate()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         systemKeyTap?.stop()
     }
@@ -136,6 +149,13 @@ final class RemoteDisplayView: NSView {
         return fps > 0 ? fps : 60
     }
 
+    /// The link is to tell of every refresh the screen makes, not of as many as the system thinks a view
+    /// might like to draw at (which on a ProMotion display can be fewer).
+    private func followEveryRefresh() {
+        let fps = Float(displayFPS)
+        refreshLink?.preferredFrameRateRange = CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
+    }
+
     /// Pixels per point on the screen this window is on (2 on a Retina display).
     private var backingScale: Int {
         Int((window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2).rounded())
@@ -195,10 +215,18 @@ final class RemoteDisplayView: NSView {
             self.keyMonitor = nil
         }
         NotificationCenter.default.removeObserver(self)
+        // Frames are put up in step with the refreshes of whichever screen this view is on; the link
+        // follows the window from screen to screen by itself.
+        refreshLink?.invalidate()
+        refreshLink = nil
         guard let window else {
             systemKeyTap?.stop()
             return
         }
+        let link = displayLink(target: RefreshTarget(session), selector: #selector(RefreshTarget.refreshed(_:)))
+        link.add(to: .main, forMode: .common)
+        refreshLink = link
+        followEveryRefresh()
         window.acceptsMouseMovedEvents = true
         window.makeFirstResponder(self)
         // Everything the app would otherwise act on (⌘Q, ⌘W, ⌘H, menu shortcuts…) goes to the
@@ -224,6 +252,7 @@ final class RemoteDisplayView: NSView {
     @objc private func windowStateChanged(_ note: Notification) {
         if note.name == NSWindow.didResignKeyNotification { releaseModifiers() }
         if note.name == NSWindow.didChangeBackingPropertiesNotification || note.name == NSWindow.didChangeScreenNotification {
+            followEveryRefresh()
             needsLayout = true // the pixel-exact placement depends on the backing scale
             scheduleViewportUpdate()
         }

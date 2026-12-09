@@ -27,6 +27,7 @@ final class WireTests: XCTestCase {
             .uplinkState(camera: false, microphone: true),
             .receiverReport(ReceiverReport(framesDelivered: 600, packetsReceived: 20000, packetsLost: 12, keyframeRequests: 1, excessDelayMs: 3.5, rttMs: 2.25)),
             .clipboard("hello\nworld 🌍"),
+            .hostReport(HostReport(capturedFPS: 118.5, sentFPS: 117, lostFPS: 1.5, encodeMs: 6.25, captureGaps: 2)),
             .bye(reason: "user"),
         ]
         for m in messages {

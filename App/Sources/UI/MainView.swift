@@ -75,7 +75,7 @@ private struct ConnectPane: View {
                     Text("30 fps").tag(30)
                 }
                 Toggle("Sharper coloured text (4:4:4)", isOn: $model.viewerSettings.chroma444)
-                Toggle("Smooth motion (adds a few milliseconds)", isOn: $model.viewerSettings.smoothPlayout)
+                Toggle("Smooth motion (holds frames a few milliseconds to keep them evenly spaced)", isOn: $model.viewerSettings.smoothPlayout)
             }
             Section("Camera and microphone") {
                 Picker("Camera", selection: $model.viewerSettings.cameraMode) {
@@ -186,7 +186,8 @@ private struct SharePane: View {
                 if model.connectedClient != nil {
                     if let s = model.hostStats, s.width > 0 {
                         LabeledContent("Stream") {
-                            Text(String(format: "%d×%d · %.0f fps · %.1f Mbps · encode %.1f ms", s.width, s.height, s.fps, s.bitrateMbps, s.encodeMs))
+                            Text(String(format: "%d×%d · %.0f fps%@ · %.1f Mbps · encode %.1f ms", s.width, s.height, s.fps,
+                                        s.lostFPS >= 0.5 ? String(format: " (%.0f lost)", s.lostFPS) : "", s.bitrateMbps, s.encodeMs))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }

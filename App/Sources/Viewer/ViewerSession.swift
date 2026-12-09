@@ -53,7 +53,8 @@ struct ViewerSettings {
     var cameraMode: DeviceMode = .auto
     var micMode: DeviceMode = .auto
     var playAudio = true
-    /// Show frames on an even schedule (a few ms of buffering) instead of the instant each one arrives.
+    /// Hold frames to an even schedule a few milliseconds behind, instead of showing each at the first
+    /// refresh after it happens to arrive (see `FramePacer`).
     var smoothPlayout = true
     /// Which of the host's displays to be shown: one made to fit this window when the host has no
     /// monitor of its own (the default), always one made to fit, or always the host's own.
@@ -64,11 +65,16 @@ struct ViewerSettings {
     var cameraDeviceID: String?
 }
 
+/// Everything here about frames is about the glass of this Mac's display: which refresh each frame went
+/// up at (see `FramePresenter`) — not when it was decoded or queued, which says little about what was seen.
 struct ViewerStats {
-    /// Frames of the remote screen changing that reached this screen. Passes that only sharpen a still
-    /// picture are not counted.
+    /// Frames of the remote screen changing that were shown. Passes that only sharpen a still picture
+    /// are not counted.
     var fps: Double = 0
+    /// Frames that arrived and were decoded, shown or not.
+    var receivedFPS: Double = 0
     var bitrateMbps: Double = 0
+    /// From capture on the host to the glass here.
     var latencyMs: Double = 0
     var latencyP95Ms: Double = 0
     var decodeMs: Double = 0
@@ -80,11 +86,20 @@ struct ViewerStats {
     var chroma444 = false
     var audioBufferMs: Double = 0
     var audioPackets: UInt32 = 0
-    /// Time between consecutive frames reaching the screen queue. Even spacing is what looks smooth.
+    /// Time between consecutive frames of a motion on the glass. Even spacing is what looks smooth.
     var frameIntervalP95Ms: Double = 0
     var frameIntervalMaxMs: Double = 0
-    /// How long smooth playout held the typical frame of the last second before showing it.
+    /// Frames of a motion that went up a refresh or more away from where the host's cadence put them:
+    /// what the eye sees as a hitch. Per second.
+    var hitches = 0
+    /// Frames that were decoded but never shown (a newer one was due by then). Per second.
+    var skipped = 0
+    /// How long the typical frame of the last second waited for its refresh after being decoded.
     var playoutDelayMs: Double = 0
+    /// How often this Mac's display is refreshing (Hz).
+    var displayHz: Double = 0
+    /// What the host says about its end (nil from a host that doesn't say).
+    var host: HostReport?
 }
 
 enum ViewerTarget: Hashable {
@@ -125,13 +140,16 @@ final class ViewerSession: ObservableObject, Identifiable {
         didSet { settingsChanged(from: oldValue) }
     }
 
+    /// Testing: make what arrives from the host late, lost or stalled, as a poor network would.
+    var impairment: ImpairedLink.Impairment?
     /// Testing: send camera / microphone even if the host has no virtual device to put them on.
     var assumeHostDevices = false
     /// False in view-only mode: nothing typed or clicked here reaches the host.
     var sendsInput: Bool { !settings.viewOnly }
 
     /// The layer the remote screen is drawn into. The display view hosts it.
-    let displayLayer = AVSampleBufferDisplayLayer()
+    var displayLayer: CALayer { presenter.layer }
+    private let presenter = FramePresenter()
     /// Remote pointer changed (nil = hide the local pointer because the host draws it). Main queue.
     var onCursor: ((NSCursor?) -> Void)?
 
@@ -149,7 +167,6 @@ final class ViewerSession: ObservableObject, Identifiable {
     private var statsTimer: DispatchSourceTimer?
 
     private let decoder = VideoDecoder()
-    private var formatDescription: CMFormatDescription?
     private let audio = ClientAudio()
     private let camera = CameraCapturer()
     private var cameraEncoder: VideoEncoder?
@@ -170,16 +187,18 @@ final class ViewerSession: ObservableObject, Identifiable {
     // Stats (guarded by statsLock).
     private let statsLock = UnfairLock()
     private var frameCount = 0
+    private var decodedCount = 0
+    private var hitchCount = 0
     private var latency = RollingStat(capacity: 240)
     private var decodeTimes = RollingStat(capacity: 240)
-    private var leads = RollingStat(capacity: 240)
+    private var waits = RollingStat(capacity: 240)
     private var intervals = RollingStat(capacity: 240)
-    private var lastPresent: Double = 0
-
-    // Presentation (guarded by presentLock): frames are decoded and shown one at a time, in order.
-    private let presentLock = UnfairLock()
-    private var playout = PlayoutScheduler()
-    private var smoothPlayout = true
+    private var lastGlass: Double = 0
+    private var lastShownCapture: Double = 0
+    private var refreshPeriod: Double = 0
+    private var clockOffsetMicros: Int64 = 0
+    private var hostReport: HostReport?
+    private var lastSkipped = 0
     private var lastBytes: UInt64 = 0
     private var lastStatsTime = Clock.now()
     private var pendingWidth = 0
@@ -190,10 +209,10 @@ final class ViewerSession: ObservableObject, Identifiable {
         self.accessKey = accessKey
         self.settings = settings
         live = settings
-        smoothPlayout = settings.smoothPlayout
         hostName = target.displayName
-        displayLayer.videoGravity = .resize
-        displayLayer.backgroundColor = NSColor.black.cgColor
+        presenter.setSmooth(settings.smoothPlayout)
+        presenter.onPresented = { [weak self] shown in self?.framePresented(shown) }
+        presenter.onLayerFailed = { [weak self] in self?.queue.async { self?.control?.send(.requestKeyframe) } }
     }
 
     // MARK: Connect
@@ -204,6 +223,8 @@ final class ViewerSession: ObservableObject, Identifiable {
     func connect(viewportPixels: CGSize, displayFPS: Int, scale: Int) {
         guard state == .idle else { return }
         state = .connecting
+        presenter.setDisplayFPS(displayFPS)
+        presenter.start()
         queue.async { [self] in
             viewport = viewportPixels
             self.displayFPS = displayFPS
@@ -254,8 +275,10 @@ final class ViewerSession: ObservableObject, Identifiable {
     }
 
     private func currentRequest() -> VideoRequest {
-        // Automatic: every frame this screen can show, and none it can't.
-        let fps = live.maxFPS == ViewerSettings.automaticFPS ? min(max(displayFPS, 30), 120) : live.maxFPS
+        // Automatic: every frame this screen can show. And never more than it can show, whatever was
+        // chosen: the extra frames would only be thrown away here, unevenly.
+        let shows = min(max(displayFPS, 30), 120)
+        let fps = live.maxFPS == ViewerSettings.automaticFPS ? shows : min(live.maxFPS, shows)
         return VideoRequest(viewportWidth: UInt16(clamping: Int(viewport.width)), viewportHeight: UInt16(clamping: Int(viewport.height)),
                      maxFPS: UInt8(clamping: fps), maxBitrateKbps: UInt32(live.maxBitrateMbps * 1000),
                      prefer444: live.chroma444, clientSideCursor: true, maxLongEdge: live.quality.maxLongEdge,
@@ -306,6 +329,8 @@ final class ViewerSession: ObservableObject, Identifiable {
                 hostWantsMic = micWanted
                 applyUplink()
             }
+        case let .hostReport(report):
+            statsLock.withLock { hostReport = report }
         case .requestKeyframe:
             cameraLock.withLock { cameraEncoder }?.requestKeyframe()
         case let .clipboard(text):
@@ -326,7 +351,7 @@ final class ViewerSession: ObservableObject, Identifiable {
         }
         let link = UDPLink(connection: NWConnection(host: host, port: port, using: UDPLink.parameters()), queue: queue)
         link.onFailed = { [weak self] message in self?.fail("Media connection failed: \(message)") }
-        let transport = MediaTransport(link: link, keys: keys, queue: queue)
+        let transport = MediaTransport(link: impairment.map { ImpairedLink(link, queue: queue, impairment: $0) } ?? link, keys: keys, queue: queue)
         self.transport = transport
         transport.onSessionPacket = { [weak self] kind, _ in
             if kind == 7 { self?.mediaReady() }
@@ -358,7 +383,14 @@ final class ViewerSession: ObservableObject, Identifiable {
         helloTimer?.cancel()
         helloTimer = nil
 
-        decoder.onDecoded = { [weak self] frame in self?.present(frame) }
+        decoder.onDecoded = { [weak self] frame in
+            guard let self else { return }
+            self.statsLock.withLock {
+                if !frame.still { self.decodedCount += 1 }
+                self.decodeTimes.add(frame.decodeMillis)
+            }
+            self.presenter.enqueue(frame)
+        }
         decoder.onFailure = { [weak self] in
             self?.transport?.resyncIncomingVideo()
             self?.control?.send(.requestKeyframe)
@@ -397,58 +429,39 @@ final class ViewerSession: ObservableObject, Identifiable {
         decoder.decode(frame.data)
     }
 
-    /// Called on a VideoToolbox thread for every decoded frame.
-    private func present(_ frame: DecodedFrame) {
-        presentLock.lock()
-        defer { presentLock.unlock() }
-        if formatDescription == nil || !CMVideoFormatDescriptionMatchesImageBuffer(formatDescription!, imageBuffer: frame.pixelBuffer) {
-            var fd: CMFormatDescription?
-            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: frame.pixelBuffer, formatDescriptionOut: &fd)
-            formatDescription = fd
-        }
-        guard let formatDescription else { return }
-
-        // When to show it. Smooth playout reproduces the host's capture cadence exactly (see
-        // PlayoutScheduler); otherwise, or if the frame is already late, it goes up on the next refresh.
-        let now = Clock.now()
-        var lead = 0.0
-        if smoothPlayout {
-            lead = max(0, playout.schedule(capture: Double(frame.captureTimeMicros) / 1e6, arrival: now, still: frame.still) - now)
-        }
-        let immediate = lead < 0.0005
-        // The layer reads timestamps against the host clock, so "now + lead" is a wall-clock appointment.
-        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
-        let pts = immediate ? hostNow : CMTimeAdd(hostNow, CMTime(seconds: lead, preferredTimescale: 1_000_000_000))
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        guard CMSampleBufferCreateForImageBuffer(allocator: nil, imageBuffer: frame.pixelBuffer, dataReady: true, makeDataReadyCallback: nil, refcon: nil,
-                                                 formatDescription: formatDescription, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return }
-        if immediate, let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
-            renderer.flush()
-            control?.send(.requestKeyframe)
-        }
-        renderer.enqueue(sample)
-
-        // Stats describe what reaches the screen: latency includes the playout delay.
-        let shown = now + lead
-        let offset = transport?.remoteClockOffsetMicros ?? 0
-        let latencyMs = Double(Int64(Clock.nowMicros()) + offset - Int64(frame.captureTimeMicros)) / 1000 + lead * 1000
+    /// A frame has been handed to the screen, for the refresh it says. Called on the presenting thread, in order.
+    private func framePresented(_ shown: FramePresenter.Presented) {
         statsLock.withLock {
-            if !frame.still { frameCount += 1 }
-            // Spacing is about motion: a still picture being sharpened has no cadence to judge.
-            if lastPresent > 0, !frame.still { intervals.add((shown - lastPresent) * 1000) }
-            lastPresent = frame.still ? 0 : shown
+            pendingWidth = shown.width
+            pendingHeight = shown.height
+            refreshPeriod = shown.refreshPeriod
+            waits.add(shown.waited * 1000)
+            let latencyMs = (shown.glass - shown.capture) * 1000 + Double(clockOffsetMicros) / 1000
             if latencyMs > -50, latencyMs < 5000 { latency.add(max(0, latencyMs)) }
-            decodeTimes.add(frame.decodeMillis)
-            pendingWidth = frame.width
-            pendingHeight = frame.height
-            leads.add(lead * 1000)
+            // Cadence is about motion: a still picture being sharpened has none, and neither has the first
+            // frame after a pause.
+            guard !shown.still else {
+                lastGlass = 0
+                return
+            }
+            frameCount += 1
+            let captured = shown.capture - lastShownCapture
+            if lastGlass > 0, captured > 0, captured <= 0.05 {
+                let spacing = shown.glass - lastGlass
+                intervals.add(spacing * 1000)
+                // On screen as far apart as they were captured, to within half a refresh: even. (A frame
+                // that was skipped leaves the ones around it evenly placed: it is counted as skipped.)
+                if abs(spacing - captured) > shown.refreshPeriod * 0.5 { hitchCount += 1 }
+            }
+            lastGlass = shown.glass
+            lastShownCapture = shown.capture
         }
+    }
+
+    /// The screen the picture is on refreshed at `timestamp` and will next at `target` (the view's
+    /// display link says so, on every refresh): frames are handed over in step with it.
+    func displayRefreshed(timestamp: Double, target: Double) {
+        presenter.refresh(timestamp: timestamp, target: target)
     }
 
     // MARK: Input / viewport
@@ -461,6 +474,7 @@ final class ViewerSession: ObservableObject, Identifiable {
     /// The view tells us how many pixels it has, how many make a point and how fast its screen
     /// refreshes; the host is asked to match (debounced by the view).
     func updateViewport(pixels: CGSize, displayFPS: Int, scale: Int) {
+        presenter.setDisplayFPS(displayFPS)
         queue.async { [self] in
             guard pixels.width >= 64, pixels.height >= 64 else { return }
             viewport = pixels
@@ -484,12 +498,7 @@ final class ViewerSession: ObservableObject, Identifiable {
             live = snapshot
             sendRequestIfChanged()
         }
-        if old.smoothPlayout != settings.smoothPlayout {
-            presentLock.withLock {
-                smoothPlayout = snapshot.smoothPlayout
-                playout.reset()
-            }
-        }
+        if old.smoothPlayout != settings.smoothPlayout { presenter.setSmooth(snapshot.smoothPlayout) }
         if !settings.playAudio { audio.playback.reset() }
         if old.syncClipboard != settings.syncClipboard, state == .connected {
             if settings.syncClipboard {
@@ -611,6 +620,8 @@ final class ViewerSession: ObservableObject, Identifiable {
             return
         }
         let t = transport.stats
+        let clockOffset = transport.remoteClockOffsetMicros
+        statsLock.withLock { clockOffsetMicros = clockOffset }
         control?.send(.receiverReport(ReceiverReport(framesDelivered: t.receive.framesDelivered, packetsReceived: t.receive.packetsReceived,
                                                      packetsLost: t.receive.packetsNacked, keyframeRequests: t.receive.keyframeRequests,
                                                      excessDelayMs: Float(delay.excessMs), rttMs: Float(transport.rtt * 1000))))
@@ -618,23 +629,32 @@ final class ViewerSession: ObservableObject, Identifiable {
         let dt = now - lastStatsTime
         guard dt >= 1 else { return }
         var s = ViewerStats()
+        let skippedSoFar = presenter.pacing.skipped
         statsLock.withLock {
             s.fps = Double(frameCount) / dt
+            s.receivedFPS = Double(decodedCount) / dt
             s.latencyMs = latency.percentile(0.5)
             s.latencyP95Ms = latency.percentile(0.95)
             s.decodeMs = decodeTimes.percentile(0.5)
             s.width = pendingWidth
             s.height = pendingHeight
-            // What smoothing actually cost the frames of this second (zero for isolated updates).
-            s.playoutDelayMs = leads.percentile(0.5)
-            leads.reset()
+            // What waiting for the right refresh cost the frames of this second.
+            s.playoutDelayMs = waits.percentile(0.5)
+            waits.reset()
             s.frameIntervalP95Ms = intervals.percentile(0.95)
             s.frameIntervalMaxMs = intervals.max
+            s.hitches = Int((Double(hitchCount) / dt).rounded())
+            s.skipped = Int((Double(skippedSoFar - lastSkipped) / dt).rounded())
+            s.displayHz = refreshPeriod > 0 ? 1 / refreshPeriod : 0
+            s.host = hostReport
+            lastSkipped = skippedSoFar
             // Per-second figures: a hitch shows up in the second it happened and nowhere else.
             intervals.reset()
             latency.reset()
             decodeTimes.reset()
             frameCount = 0
+            decodedCount = 0
+            hitchCount = 0
         }
         s.bitrateMbps = Double(t.bytesReceived &- lastBytes) * 8 / dt / 1e6
         s.rttMs = transport.rtt * 1000
@@ -675,6 +695,7 @@ final class ViewerSession: ObservableObject, Identifiable {
         }
         decoder.onDecoded = nil
         DispatchQueue.main.async { [self] in
+            presenter.stop()
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
             activity = nil
             clipboard.stop()
