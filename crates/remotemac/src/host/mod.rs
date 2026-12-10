@@ -101,6 +101,10 @@ pub enum HostEvent {
     Listening { port: u16 },
     Stopped,
     Failed(String),
+    /// The port is another program's: as a rule one that shares this Mac already (the RemoteMac
+    /// app, or another app with this crate in it), which has an access key of its own. A viewer
+    /// that comes to this Mac reaches that one.
+    PortTaken { port: u16 },
     /// A viewer (by the name it gave) has connected and holds the access key.
     ClientConnected(String),
     /// The viewer has gone, and why if there is a reason.
@@ -220,8 +224,8 @@ impl Host {
         *quitting = Some(QuitObserver(token));
     }
 
-    /// Start sharing (stopping first, if already sharing). Returns at once: `Listening` or
-    /// `Failed` follows.
+    /// Start sharing (stopping first, if already sharing). Returns at once: `Listening`,
+    /// `PortTaken` or `Failed` follows.
     pub fn start(&self, config: HostConfig) {
         self.stop_when_the_app_quits();
         let mut running = self.running.lock().unwrap();
@@ -348,8 +352,20 @@ struct Server {
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// A listener and a media socket on the same port, for IPv6 and IPv4 both where the system
-/// allows one socket for the two.
+/// allows one socket for the two. A port that's asked for and is somebody's is nobody else's:
+/// IPv4 alone is for a system without the other, not a way round whoever has the port.
 fn bind(port: u16) -> io::Result<(TcpListener, UdpSocket, u16)> {
+    // A program with only IPv4's side of the port leaves IPv6's free to take, and the two would
+    // then each be reached by a part of the network, each with its own access key.
+    if port != 0 {
+        let probe = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        probe.set_reuse_address(true)?;
+        if let Err(error) = probe.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+            && error.kind() == io::ErrorKind::AddrInUse
+        {
+            return Err(error);
+        }
+    }
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to listen on");
     for address in [SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))] {
         // With no port asked for, the one TCP is given may be taken for UDP: try a few.
@@ -372,6 +388,7 @@ fn bind(port: u16) -> io::Result<(TcpListener, UdpSocket, u16)> {
             })();
             match attempt {
                 Ok(bound) => return Ok(bound),
+                Err(error) if port != 0 && error.kind() == io::ErrorKind::AddrInUse => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -387,6 +404,10 @@ impl Server {
     async fn serve(self: Arc<Self>, mut stopped: watch::Receiver<bool>) {
         let (listener, socket, port) = match bind(self.config.port) {
             Ok(bound) => bound,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                self.emit(HostEvent::PortTaken { port: self.config.port });
+                return;
+            }
             Err(error) => {
                 self.emit(HostEvent::Failed(error.to_string()));
                 return;
@@ -523,6 +544,20 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port another program listens on isn't shared with it, on either kind of address.
+    #[test]
+    fn a_port_that_is_taken_is_left_to_whoever_has_it() {
+        for address in ["[::]:0", "0.0.0.0:0"] {
+            let Ok(theirs) = std::net::TcpListener::bind(address) else { continue };
+            let port = theirs.local_addr().unwrap().port();
+            let error = bind(port).expect_err("the port is taken");
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{address}");
+            // And it's there to take once they've gone.
+            drop(theirs);
+            assert_eq!(bind(port).expect("the port is free").2, port, "{address}");
+        }
+    }
 
     #[test]
     fn what_a_viewer_sends_is_counted_by_kind() {

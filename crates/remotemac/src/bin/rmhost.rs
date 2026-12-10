@@ -180,6 +180,12 @@ mod macos {
                 eprintln!("could not share: {why}");
                 std::process::exit(1);
             }
+            HostEvent::PortTaken { port } => {
+                eprintln!(
+                    "could not share: port {port} is taken. Another program shares this Mac on it already (the RemoteMac app, if it's open), with its own access key: stop that one, or give this one another port with --port."
+                );
+                std::process::exit(1);
+            }
             HostEvent::ClientConnected(who) => println!("{who} connected"),
             HostEvent::ClientDisconnected(why) => println!("viewer gone: {}", why.as_deref().unwrap_or("it left")),
         }));
