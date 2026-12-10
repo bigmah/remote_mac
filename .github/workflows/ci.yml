@@ -1,0 +1,19 @@
+# What needs no Mac is tested on Linux too: the wire, the crypto, the assembling and pacing of
+# frames, and the transport. (What does need one is tested on one: `cargo test --workspace`.)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: The portable crates, on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test
+        run: cargo test --locked -p remotemac-core -p remotemac-net -p remotemac

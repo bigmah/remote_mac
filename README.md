@@ -243,7 +243,8 @@ devices_probe` says when an app opens or closes them, which is what a host goes 
 window it is given, each where the app says (`place`), as a small slow tile or opened up with the
 keyboard and the pointer, sending this Mac's camera and microphone when the other wants them. A tile
 asks its host for a few frames a second with no sound (`VideoRequest`'s `fps`, `systemAudio` and
-`idle`), which this app's host honours too.
+`idle`), which this app's host honours too. What needs no Mac (`remotemac-core`, `remotemac-net`)
+is tested on Linux as well, on each push (`.github/workflows/ci.yml`).
 
 The camera extension and the microphone driver stay as they are, in Swift and C, since macOS loads
 them itself. `RM_BUNDLE_ID=com.example.app scripts/build-native.sh [local|team] [output folder]` builds
