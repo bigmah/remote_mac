@@ -173,6 +173,9 @@ pub(crate) struct Session {
     mic_jitter: Arc<AudioJitterBuffer>,
     mic_output: AudioDeviceOutput,
     camera_feeder: VirtualCameraFeeder,
+    /// Whether an app here had the virtual camera open, the last time the camera's thread
+    /// asked (asking closes the feed for a moment, which is that thread's to do).
+    camera_wanted: AtomicBool,
     camera_decoder: Mutex<Option<VideoDecoder>>,
 }
 
@@ -311,6 +314,7 @@ impl Session {
                 mic_output: AudioDeviceOutput::new(mic_jitter.clone()),
                 mic_jitter,
                 camera_feeder: VirtualCameraFeeder::new(),
+                camera_wanted: AtomicBool::new(false),
                 camera_decoder: Mutex::new(None),
             }
         })
@@ -1265,7 +1269,11 @@ impl Session {
             Some(devices) => (devices.camera_wanted.load(Ordering::Relaxed), devices.mic_wanted.load(Ordering::Relaxed)),
             None => {
                 let offered = self.config.uplink_devices;
-                (offered && VirtualCameraFeeder::is_in_use(), offered && VirtualMic::is_in_use())
+                if offered {
+                    let me = self.clone();
+                    self.camera_queue.run(move || me.camera_wanted.store(me.camera_feeder.is_wanted(), Ordering::Release));
+                }
+                (offered && self.camera_wanted.load(Ordering::Acquire), offered && VirtualMic::is_in_use())
             }
         };
         if queue.last_demand != Some(demand) {

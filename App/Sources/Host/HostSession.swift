@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Network
+import os
 import RemoteMacKit
 
 struct HostConfiguration {
@@ -142,6 +143,8 @@ final class HostSession {
     private let cameraQueue = DispatchQueue(label: "remotemac.host.camera", qos: .userInitiated)
     private var cameraDecoder: VideoDecoder?
     private let cameraFeeder = VirtualCameraFeeder()
+    /// Whether an app here had the virtual camera open, the last time the camera's queue asked.
+    private let cameraWanted = OSAllocatedUnfairLock(initialState: false)
     private var uplinkCamera = false
     private var uplinkMic = false
 
@@ -832,7 +835,13 @@ final class HostSession {
         if let report { control.send(.hostReport(report)) }
         // Tell the viewer when an app here opens (or closes) the virtual camera / microphone,
         // so it can switch its real devices on only while they are wanted.
-        let demand = (camera: VirtualCameraFeeder.isInUse, mic: VirtualMic.isInUse)
+        // Asking about the camera closes its feed for a moment, which is its queue's to do: this
+        // has what that found the last time.
+        cameraQueue.async { [self] in
+            let wanted = cameraFeeder.isWanted()
+            cameraWanted.withLock { $0 = wanted }
+        }
+        let demand = (camera: cameraWanted.withLock { $0 }, mic: VirtualMic.isInUse)
         if lastDemand == nil || lastDemand! != demand {
             lastDemand = demand
             control.send(.deviceDemand(camera: demand.camera, microphone: demand.mic))

@@ -15,6 +15,8 @@
 //!   microphone, which are then never switched on or asked for
 //! - `--camera MODE`, `--mic MODE`   `auto` (while an app on that Mac uses it: the default),
 //!   `on` or `off`, for every Mac
+//! - `--camera-device NAME`  which of this Mac's cameras is sent, by its name or a part of it
+//!   (default: the system's)
 //! - `--expand N@SECONDS`    open tile N (from 0) so many seconds in
 //! - `--collapse@SECONDS`    make it a tile again
 //! - `--hide@SECONDS`, `--show@SECONDS`   as the app does when the page with the tiles is not shown
@@ -311,18 +313,19 @@ mod macos {
         stand_ins: bool,
         camera: Uplink,
         mic: Uplink,
+        camera_device: Option<String>,
         script: Script,
     }
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT]=KEY …"
+            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT]=KEY …"
         );
         std::process::exit(2);
     }
 
     fn options() -> Options {
-        let mut options = Options { targets: Vec::new(), size: (1200.0, 760.0), activate: true, view_only: false, clipboard: true, stand_ins: false, camera: Uplink::Auto, mic: Uplink::Auto, script: Script::default() };
+        let mut options = Options { targets: Vec::new(), size: (1200.0, 760.0), activate: true, view_only: false, clipboard: true, stand_ins: false, camera: Uplink::Auto, mic: Uplink::Auto, camera_device: None, script: Script::default() };
         let mut args = std::env::args().skip(1);
         let at = |text: &str| -> Option<(usize, f64)> {
             let (index, seconds) = text.split_once('@')?;
@@ -350,6 +353,7 @@ mod macos {
                     "--stand-in-devices" => options.stand_ins = true,
                     "--camera" => options.camera = mode(value()),
                     "--mic" => options.mic = mode(value()),
+                    "--camera-device" => options.camera_device = Some(value()),
                     "--seconds" => options.script.seconds = Some(value().parse().unwrap_or_else(|_| usage())),
                     "--expand" => options.script.expand = Some(at(&value()).unwrap_or_else(|| usage())),
                     "--test-input" => options.script.test_input = Some(at(&value()).unwrap_or_else(|| usage())),
@@ -404,6 +408,14 @@ mod macos {
         settings.view_only = options.view_only;
         settings.sync_clipboard = options.clipboard;
         settings.stand_in_devices = options.stand_ins;
+        if let Some(wanted) = &options.camera_device {
+            let Some(camera) = Viewer::cameras().into_iter().find(|camera| camera.name.contains(wanted.as_str()) || camera.id == *wanted) else {
+                eprintln!("rmgrid: no camera here is called \"{wanted}\"");
+                std::process::exit(2);
+            };
+            println!("camera: {}", camera.name);
+            settings.camera_device_id = Some(camera.id);
+        }
         viewer.set_settings(settings);
         let events: RefCell<Events> = RefCell::new(viewer.events().expect("the viewer's events, asked for once"));
         let tiles = options

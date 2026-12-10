@@ -237,7 +237,8 @@ they were written for. They speak this app's protocol, so either side of a sessi
 camera and microphone follow what an app on the host opens, with no camera, microphone, extension or
 driver in it: `rmhost --stand-in-devices` says it has both and is told `camera on`, `mic off` and so
 on, on its input, as an app opening them would tell it, and `rmgrid --stand-in-devices` sends a drawn
-picture and a tone for its own. An app takes the
+picture and a tone for its own. With the real ones installed, `cargo run -p remotemac-macos --example
+devices_probe` says when an app opens or closes them, which is what a host goes by. An app takes the
 `remotemac` crate: `Host` shares the Mac it runs on, and `Viewer` draws any number of Macs over a
 window it is given, each where the app says (`place`), as a small slow tile or opened up with the
 keyboard and the pointer, sending this Mac's camera and microphone when the other wants them. A tile

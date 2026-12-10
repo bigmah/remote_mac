@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -20,7 +21,8 @@ use objc2_core_media::{
 };
 use objc2_core_media_io::{
     CMIODeviceID, CMIODeviceStartStream, CMIODeviceStopStream, CMIOObjectGetPropertyData, CMIOObjectGetPropertyDataSize, CMIOObjectHasProperty,
-    CMIOObjectID, CMIOObjectPropertyAddress, CMIOObjectPropertySelector, CMIOStreamCopyBufferQueue, CMIOStreamID, kCMIODevicePropertyDeviceUID,
+    CMIOObjectID, CMIOObjectPropertyAddress, CMIOObjectPropertySelector, CMIOStreamCopyBufferQueue, CMIOStreamID, kCMIODevicePropertyDeviceIsRunning,
+    kCMIODevicePropertyDeviceIsRunningSomewhere, kCMIODevicePropertyDeviceUID,
     kCMIODevicePropertyStreams, kCMIOHardwarePropertyDevices, kCMIOObjectPropertyElementMain, kCMIOObjectPropertyScopeGlobal, kCMIOObjectSystemObject,
 };
 use objc2_core_video::{
@@ -114,6 +116,29 @@ fn string_property(object: CMIOObjectID, selector: CMIOObjectPropertySelector) -
     Some(value.to_string())
 }
 
+fn u32_property(object: CMIOObjectID, selector: CMIOObjectPropertySelector) -> Option<u32> {
+    let address = global_address(selector);
+    // SAFETY: `address` is a live local.
+    if !unsafe { CMIOObjectHasProperty(object, &address) } {
+        return None;
+    }
+    let (mut value, mut used) = (0u32, 0u32);
+    // SAFETY: a property of this kind is one 32-bit number, which is what `value` has room for.
+    let status = unsafe { CMIOObjectGetPropertyData(object, &address, 0, ptr::null(), 4, &mut used, (&raw mut value).cast()) };
+    (status == 0 && used == 4).then_some(value)
+}
+
+/// Whether any program at all has one of the camera's streams going: an app that shows its
+/// picture, or one that feeds it.
+fn running_somewhere(device: CMIODeviceID) -> bool {
+    u32_property(device, kCMIODevicePropertyDeviceIsRunningSomewhere) == Some(1)
+}
+
+/// Whether this program has.
+fn running_here(device: CMIODeviceID) -> bool {
+    u32_property(device, kCMIODevicePropertyDeviceIsRunning) == Some(1)
+}
+
 fn find_device() -> Option<CMIODeviceID> {
     object_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)
         .into_iter()
@@ -125,7 +150,21 @@ unsafe extern "C-unwind" fn queue_altered(_stream: CMIOStreamID, _token: *mut c_
 
 // The feeder.
 
+/// How often a camera that is being fed is looked at for an app still showing it, and how
+/// long the feed is closed to look. With nobody else the system says so 4 to 5 ms after the
+/// sink closes (measured); with somebody it never does, and this is how long that's waited for.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+const LOOK_FOR: Duration = Duration::from_millis(30);
+/// For how long after this stops feeding the system may still count it.
+const SETTLES_IN: Duration = Duration::from_millis(100);
+
 struct FeederState {
+    /// Whether an app had the camera open when that was last found out, and when that was
+    /// while the camera is being fed.
+    wanted: bool,
+    looked: Option<Instant>,
+    /// When this last stopped feeding.
+    stopped: Option<Instant>,
     device_id: CMIODeviceID,
     sink_stream_id: CMIOStreamID,
     queue: Option<CFRetained<CMSimpleQueue>>,
@@ -150,6 +189,9 @@ impl VirtualCameraFeeder {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(FeederState {
+                wanted: false,
+                looked: None,
+                stopped: None,
                 device_id: 0,
                 sink_stream_id: 0,
                 queue: None,
@@ -166,10 +208,57 @@ impl VirtualCameraFeeder {
         find_device().is_some()
     }
 
-    /// Whether an app has the virtual camera open.
+    /// Whether any program has the virtual camera going: an app showing its picture, or a
+    /// host feeding it. For a host to know whether to ask for a camera, [`is_wanted`] on its
+    /// feeder, which leaves its own feeding out.
+    ///
+    /// [`is_wanted`]: Self::is_wanted
     pub fn is_in_use() -> bool {
-        let Some(device) = find_device() else { return false };
-        string_property(device, VirtualCameraConstants::IN_USE_SELECTOR).as_deref() == Some("1")
+        find_device().is_some_and(running_somewhere)
+    }
+
+    /// Whether an app has the virtual camera open, to be asked a few times a second: what a
+    /// host tells its viewer, which sends its camera while it's so.
+    ///
+    /// The system says whether anyone has the camera going, and that is the answer until
+    /// this feeds it. From then on the system's answer counts the feeding too, so every
+    /// couple of seconds the sink is closed for a moment to see whether anyone is left, and
+    /// opened again: under a frame's time with nobody, a frame's with somebody, and the
+    /// extension goes on showing the last picture meanwhile.
+    ///
+    /// The extension's own count of the apps that have it open (`IN_USE_SELECTOR`) isn't
+    /// asked. macOS gives a program the answer it first got for as long as it runs unless the
+    /// extension announces each change, and one that doesn't may be what is installed.
+    pub fn is_wanted(&self) -> bool {
+        let mut state = lock(&self.state);
+        if !state.started {
+            let Some(device) = find_device() else { return false };
+            // For a few milliseconds after this stops feeding, the system still counts it:
+            // until that's over, what was last found out stands.
+            if !running_here(device) && state.stopped.is_none_or(|at| at.elapsed() >= SETTLES_IN) {
+                state.wanted = running_somewhere(device);
+            }
+            return state.wanted;
+        }
+        if state.looked.is_some_and(|at| at.elapsed() < LOOK_EVERY) {
+            return state.wanted;
+        }
+        let device = state.device_id;
+        Self::close(&mut state);
+        let closed = Instant::now();
+        let mut wanted = true;
+        while closed.elapsed() < LOOK_FOR {
+            if !running_somewhere(device) {
+                wanted = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // If it won't open again, the next frame's `start` tries.
+        Self::open(&mut state);
+        state.wanted = wanted;
+        state.looked = Some(Instant::now());
+        wanted
     }
 
     /// Open the camera's sink. True if frames can be sent (already open counts).
@@ -178,6 +267,13 @@ impl VirtualCameraFeeder {
         if state.started {
             return true;
         }
+        // Whoever has this started says an app wants the camera, or will have it regardless:
+        // that's looked into after a while, not at once.
+        state.looked = Some(Instant::now());
+        Self::open(&mut state)
+    }
+
+    fn open(state: &mut FeederState) -> bool {
         let Some(device) = find_device() else { return false };
         let streams = object_ids(device, kCMIODevicePropertyStreams);
         // The extension adds the source stream first and the sink second.
@@ -210,6 +306,14 @@ impl VirtualCameraFeeder {
 
     pub fn stop(&self) {
         let mut state = lock(&self.state);
+        if state.started {
+            state.stopped = Some(Instant::now());
+        }
+        Self::close(&mut state);
+        state.looked = None;
+    }
+
+    fn close(state: &mut FeederState) {
         if !state.started {
             return;
         }
@@ -665,7 +769,9 @@ mod tests {
             .collect();
         println!("RemoteMac Camera is device {device}; `rmcu` = {in_use:?}; streams {streams:?}, directions {directions:?}");
         assert!(matches!(in_use.as_deref(), Some("0" | "1")), "{in_use:?}");
-        assert_eq!(VirtualCameraFeeder::is_in_use(), in_use.as_deref() == Some("1"));
+        println!("running somewhere: {}, in this program: {}", running_somewhere(device), running_here(device));
+        assert!(!running_here(device), "nothing here has started it");
+        assert_eq!(VirtualCameraFeeder::is_in_use(), running_somewhere(device));
         assert_eq!(streams.len(), 2);
         assert_eq!(directions, [Some(1), Some(0)], "the source first and the sink second");
     }
