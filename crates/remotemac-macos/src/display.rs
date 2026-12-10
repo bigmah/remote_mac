@@ -1,0 +1,1611 @@
+//! A display made to fit a viewer: its window's size and sharpness, its screen's refresh rate.
+//! (Port of `App/Sources/Host/VirtualDisplay.swift`.)
+//!
+//! The Swift keeps all of this on the main actor. Here the manager's state is behind a mutex, and
+//! each run of what the Swift does between two `await`s is one step on the main thread with that
+//! mutex held (`main_step`); the waits in between, and the caller's `will_switch`, happen on the
+//! calling thread with nothing held.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
+use objc2::rc::{Allocated, Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, NSObject};
+use objc2::{ClassType, MainThreadMarker, msg_send, sel};
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFType, CGSize};
+use objc2_core_graphics::{
+    CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay,
+    CGConfigureDisplayWithDisplayMode, CGConfigureOption, CGDirectDisplayID, CGDisplayChangeSummaryFlags,
+    CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayIsMain,
+    CGDisplayIsOnline, CGDisplayMirrorsDisplay, CGDisplayMode, CGDisplayModelNumber,
+    CGDisplayRegisterReconfigurationCallback, CGDisplayVendorNumber, CGError, CGGetOnlineDisplayList, CGMainDisplayID,
+    kCGDisplayShowDuplicateLowResolutionModes, kCGNullDirectDisplay,
+};
+use objc2_foundation::{NSArray, NSNumber, NSObjectNSKeyValueCoding, NSString, NSValue, ns_string};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+use remotemac_core::{MatchedDisplayShape, RemoteDisplayChoice, VideoRequest, error, info};
+
+use crate::util::{on_main, on_main_sync};
+
+type Shape = MatchedDisplayShape;
+
+/// The largest picture a display here is ever asked to hold, in pixels. Fixed when the display is made.
+const MAX_PIXELS_WIDE: usize = Shape::MAX_PIXELS_WIDE;
+const MAX_PIXELS_HIGH: usize = Shape::MAX_PIXELS_HIGH;
+/// Identifies displays made by this app (reported back by `CGDisplayVendorNumber`).
+const VENDOR_ID: u32 = 0x524D; // "RM"
+const DISPLAY_NAME: &str = "RemoteMac Display";
+
+/// On a Mac with monitors of its own, how long the display is kept after its viewer leaves, so
+/// that reconnecting straight away finds every window where it was. (A Mac with no monitor keeps
+/// it for as long as it is being shared: nobody is there to miss the stand-in, and the desktop is
+/// not rearranged at the start and end of every session.)
+const LINGER: Duration = Duration::from_secs(20);
+/// After the displays change, how long the arrangement is given to settle before it is looked at.
+const REVIEW_DELAY: Duration = Duration::from_millis(1500);
+/// 'unkn': what a display with no monitor behind it reports.
+const UNKNOWN_VENDOR: u32 = 0x756E_6B6E;
+
+// MARK: The private classes
+
+/// CoreGraphics' own virtual display (the mechanism behind Sidecar and AirPlay displays). Its
+/// classes are not in the public SDK, so they are looked up by name at run time and every step can
+/// come back empty — in which case the session shows the host's own display, exactly as before.
+#[derive(Clone, Copy)]
+struct Classes {
+    descriptor: &'static AnyClass,
+    settings: &'static AnyClass,
+    display: &'static AnyClass,
+    mode: &'static AnyClass,
+}
+
+impl Classes {
+    fn find() -> Option<Self> {
+        Some(Self {
+            descriptor: AnyClass::get(c"CGVirtualDisplayDescriptor").filter(|class| is_ns_object(class))?,
+            settings: AnyClass::get(c"CGVirtualDisplaySettings").filter(|class| is_ns_object(class))?,
+            display: AnyClass::get(c"CGVirtualDisplay")?,
+            mode: AnyClass::get(c"CGVirtualDisplayMode")?,
+        })
+    }
+}
+
+/// Whether instances of `class` are `NSObject`s (what `as? NSObject.Type` asks in the Swift).
+fn is_ns_object(class: &AnyClass) -> bool {
+    let mut next = Some(class);
+    while let Some(class) = next {
+        if ptr::eq(class, NSObject::class()) {
+            return true;
+        }
+        next = class.superclass();
+    }
+    false
+}
+
+/// Whether this version of macOS still has what is needed, with the methods used here.
+fn virtual_displays_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Classes::find().is_some_and(|classes| {
+            classes.display.instance_method(sel!(initWithDescriptor:)).is_some()
+                && classes.display.instance_method(sel!(applySettings:)).is_some()
+                && classes.mode.instance_method(sel!(initWithWidth:height:refreshRate:)).is_some()
+        })
+    })
+}
+
+/// `[object setValue:value forKey:key]`, as the Swift does it: key-value coding finds the property
+/// and turns a number into whatever the property holds.
+fn set_value(object: &NSObject, key: &NSString, value: &AnyObject) {
+    // SAFETY: `object` is an NSObject, and what is given here is of the kind each property takes:
+    // a string for the name, numbers for the integers, an NSValue holding a CGSize for the size,
+    // a dispatch queue, an array of modes (the tests hold the classes to that).
+    unsafe { object.setValue_forKey(Some(value), key) }
+}
+
+// MARK: What can be decided without a display
+
+/// The panel a display of this shape claims to be, in millimetres.
+///
+/// The system picks the mode a new display comes up in from how dense its pixels would be on a
+/// panel of this size: at the 110 points per inch of an ordinary desktop it chooses Retina when
+/// Retina is on offer. Claim a much larger or much smaller panel and it comes up at one pixel per
+/// point, twice the size asked for, and has to be switched (a second or more).
+fn panel_millimetres(shape: Shape) -> (f64, f64) {
+    (shape.points_wide as f64 * 25.4 / 110.0, shape.points_high as f64 * 25.4 / 110.0)
+}
+
+/// Whether a display made here can take this shape at all.
+fn can_hold(shape: Shape) -> bool {
+    shape.pixels_wide() <= MAX_PIXELS_WIDE
+        && shape.pixels_high() <= MAX_PIXELS_HIGH
+        && shape.points_wide >= 320
+        && shape.points_high >= 200
+}
+
+/// The refresh rates of the modes a display is given. The first mode is the one the display comes
+/// up in. 60 Hz is offered as well so that the system has something conventional to fall back to.
+fn mode_rates(refresh_rate: usize) -> Vec<usize> {
+    if refresh_rate > 60 { vec![refresh_rate, 60] } else { vec![refresh_rate] }
+}
+
+/// What matters here about a display mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mode {
+    points_wide: usize,
+    points_high: usize,
+    pixels_wide: usize,
+    pixels_high: usize,
+    refresh_rate: f64,
+}
+
+impl Mode {
+    fn of(mode: &CGDisplayMode) -> Self {
+        Self {
+            points_wide: CGDisplayMode::width(Some(mode)),
+            points_high: CGDisplayMode::height(Some(mode)),
+            pixels_wide: CGDisplayMode::pixel_width(Some(mode)),
+            pixels_high: CGDisplayMode::pixel_height(Some(mode)),
+            refresh_rate: CGDisplayMode::refresh_rate(Some(mode)),
+        }
+    }
+
+    /// Whether this has the size and sharpness asked for. (The refresh rate is worth having but
+    /// not worth giving the display up for.)
+    fn has_size_of(&self, shape: Shape) -> bool {
+        self.points_wide == shape.points_wide
+            && self.points_high == shape.points_high
+            && self.pixels_wide == shape.pixels_wide()
+    }
+
+    /// Whether this is exactly the mode asked for.
+    fn is(&self, shape: Shape) -> bool {
+        self.has_size_of(shape) && (self.refresh_rate - shape.refresh_rate as f64).abs() < 1.0
+    }
+}
+
+/// While waiting for a display to settle: whether, at this `attempt`, it has had time to come up
+/// and should be switched to the mode asked for. `nudges` is how often that has been done.
+fn nudge_is_due(nudges: usize, attempt: usize) -> bool {
+    nudges < 2 && attempt >= 8 + nudges * 50
+}
+
+/// What `has_own_monitor` needs to know about a display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attached {
+    built_in: bool,
+    vendor: u32,
+}
+
+/// Whether this Mac has a monitor of its own, as opposed to only the stand-in display the system
+/// makes up when there is none. `others` are the displays online apart from one made here;
+/// `graphics_are_headless` is asked only if nothing else settles it.
+fn has_own_monitor(others: &[Attached], graphics_are_headless: impl FnOnce() -> bool) -> bool {
+    if others.is_empty() {
+        return false;
+    }
+    if others.iter().any(|display| display.built_in) {
+        return true;
+    }
+    // The stand-in has no monitor behind it to name.
+    let anonymous = others.iter().filter(|display| display.vendor == 0 || display.vendor == UNKNOWN_VENDOR).count();
+    if anonymous == others.len() {
+        return false;
+    }
+    // Or the graphics hardware itself says nothing is plugged in, and there is only the one display.
+    if others.len() == 1 && graphics_are_headless() {
+        return false;
+    }
+    true
+}
+
+/// The display to make for a viewer, or `None` to show the host's own: what the viewer chose,
+/// whether one can be made here at all, and whether its window says enough to fit one to.
+fn shape_wanted(request: &VideoRequest, can_make: bool, host_has_own_monitor: impl FnOnce() -> bool) -> Option<Shape> {
+    let wanted = match request.display {
+        RemoteDisplayChoice::HostsOwn => false,
+        RemoteDisplayChoice::Matched => true,
+        RemoteDisplayChoice::Automatic => !host_has_own_monitor(),
+    };
+    if !wanted || !can_make {
+        return None;
+    }
+    // (With the limits of a display made here: `MAX_PIXELS_WIDE` by `MAX_PIXELS_HIGH`.)
+    Shape::fitting(request)
+}
+
+/// What `prepare` has to do first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstStep {
+    /// Show the host's own display; nothing made earlier is in the way.
+    ShowOwn,
+    /// Show the host's own display, once the one made earlier has gone. `shown`: this session is
+    /// being shown it now, so the desktop is about to move under it.
+    RemoveThenShowOwn { shown: bool },
+    /// The display made earlier already has the shape wanted.
+    Keep,
+    /// The display made earlier is to be given this shape.
+    Reshape(Shape),
+    /// There is no display yet: make one of this shape.
+    Make(Shape),
+}
+
+/// `wanted`: the display to make for the viewer, if any (`shape_wanted`). `existing`: the shape of
+/// the one made earlier, if there is one. `shown`: whether this session is already being shown it.
+fn first_step(wanted: Option<Shape>, existing: Option<Shape>, shown: bool) -> FirstStep {
+    match (wanted, existing) {
+        (None, None) => FirstStep::ShowOwn,
+        // One made earlier — for this viewer, or left from the one before — has to go first.
+        (None, Some(_)) => FirstStep::RemoveThenShowOwn { shown },
+        (Some(shape), Some(existing)) if existing == shape => FirstStep::Keep,
+        (Some(shape), Some(_)) => FirstStep::Reshape(shape),
+        (Some(shape), None) => FirstStep::Make(shape),
+    }
+}
+
+/// Whether the display `made` for the viewer is what the desktop is on: it is the main display,
+/// or the main display mirrors it (`main_mirrors`: what `CGDisplayMirrorsDisplay(main)` says).
+fn shows_desktop(made: u32, main: u32, main_mirrors: u32) -> bool {
+    main == made || main_mirrors == made
+}
+
+/// After the display `old` was removed: whether this Mac's own is the desktop again.
+fn own_desktop_is_back(old: u32, old_is_online: bool, main: u32, online: usize) -> bool {
+    !old_is_online && main != old && online != 0
+}
+
+// MARK: What the host has
+
+fn online_displays() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0 as CGDirectDisplayID; 32];
+    let mut count: u32 = 0;
+    // SAFETY: `ids` has room for as many as it is said to have, and `count` is a place for the
+    // number filled in.
+    if unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != CGError::Success {
+        return Vec::new();
+    }
+    ids[..(count as usize).min(ids.len())].to_vec()
+}
+
+fn current_mode(id: CGDirectDisplayID) -> Option<Mode> {
+    CGDisplayCopyDisplayMode(id).map(|mode| Mode::of(&mode))
+}
+
+/// Every mode a display offers, the plain (one pixel per point) variants of its Retina modes
+/// among them. `None` if the system has no such list for it.
+fn modes_on_offer(id: CGDirectDisplayID) -> Option<Vec<CFRetained<CGDisplayMode>>> {
+    // SAFETY: a constant of CoreGraphics', there for as long as the framework is.
+    let key = unsafe { kCGDisplayShowDuplicateLowResolutionModes };
+    let options = CFDictionary::from_slices(&[key], &[CFBoolean::new(true)]);
+    // SAFETY: the option is a boolean under a string key, as the function expects.
+    let modes = unsafe { CGDisplayCopyAllDisplayModes(id, Some(options.as_opaque())) }?;
+    // SAFETY: what CoreGraphics puts in an array are CoreFoundation objects; whether each is a
+    // display mode is checked below.
+    let modes: &CFArray<CFType> = unsafe { modes.cast_unchecked() };
+    modes.iter().map(|mode| mode.downcast::<CGDisplayMode>().ok()).collect()
+}
+
+fn describe(id: CGDirectDisplayID) -> String {
+    let mode = current_mode(id);
+    format!(
+        "{id}[{}{}vendor 0x{:x} model 0x{:x} {}x{} pt {}x{} px {:.0} Hz]",
+        if CGDisplayIsBuiltin(id) { "built-in " } else { "" },
+        if CGDisplayIsMain(id) { "main " } else { "" },
+        CGDisplayVendorNumber(id),
+        CGDisplayModelNumber(id),
+        mode.map_or(0, |mode| mode.points_wide),
+        mode.map_or(0, |mode| mode.points_high),
+        mode.map_or(0, |mode| mode.pixels_wide),
+        mode.map_or(0, |mode| mode.pixels_high),
+        mode.map_or(0.0, |mode| mode.refresh_rate),
+    )
+}
+
+fn describe_all(ids: &[CGDirectDisplayID]) -> String {
+    if ids.is_empty() {
+        "no display".to_string()
+    } else {
+        ids.iter().map(|&id| describe(id)).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// `has_own_monitor`, of the displays `others` as the system describes them.
+fn host_has_own_monitor(others: &[CGDirectDisplayID]) -> bool {
+    let attached: Vec<Attached> = others
+        .iter()
+        .map(|&id| Attached { built_in: CGDisplayIsBuiltin(id), vendor: CGDisplayVendorNumber(id) })
+        .collect();
+    has_own_monitor(&attached, graphics_are_headless)
+}
+
+/// Whether the graphics hardware itself says that nothing is plugged in.
+fn graphics_are_headless() -> bool {
+    MTLCreateSystemDefaultDevice().is_some_and(|device| device.isHeadless())
+}
+
+// MARK: The display
+
+/// A display that exists only in software, made to measure for a viewer.
+///
+/// A Mac with no monitor attached still has one display as far as apps can tell: a stand-in the
+/// window server makes up so there is somewhere to draw — 1920×1080, not Retina, 60 Hz. Streaming
+/// that can never look or move better than it does. A display made here is as large and as sharp
+/// as the viewer's window and refreshes as fast as the viewer's screen, so the desktop is rendered
+/// for the viewer in the first place: pixel for pixel, at up to 120 frames a second.
+///
+/// Main thread only: the window server tells an app about its displays through the main run loop.
+/// (Whatever makes, changes or lets go of one takes a `MainThreadMarker` to say so.)
+struct VirtualDisplay {
+    classes: Classes,
+    /// The `CGVirtualDisplay`. The display exists for exactly as long as this object does.
+    object: MainThreadBound<Retained<NSObject>>,
+    display_id: CGDirectDisplayID,
+    shape: Shape,
+}
+
+impl VirtualDisplay {
+    fn new(shape: Shape, main: MainThreadMarker) -> Option<Self> {
+        if !virtual_displays_available() {
+            return None;
+        }
+        Self::of(Classes::find()?, shape, main)
+    }
+
+    /// A display made with these classes. (The system's, but for the tests' stand-ins.)
+    fn of(classes: Classes, shape: Shape, main: MainThreadMarker) -> Option<Self> {
+        if !is_ns_object(classes.display) {
+            return None;
+        }
+        // Nothing made here may outlive this call in an autorelease pool: the display exists for
+        // exactly as long as its object does.
+        let made: Option<Retained<NSObject>> = autoreleasepool(|_| {
+            // SAFETY: the class is a subclass of NSObject (`Classes::find`), so `alloc` and
+            // `init` give an NSObject or nothing.
+            let descriptor: Option<Retained<NSObject>> = unsafe {
+                let allocated: Allocated<NSObject> = msg_send![classes.descriptor, alloc];
+                msg_send![allocated, init]
+            };
+            let descriptor = descriptor?;
+            set_value(&descriptor, ns_string!("name"), &NSString::from_str(DISPLAY_NAME));
+            set_value(&descriptor, ns_string!("maxPixelsWide"), &NSNumber::new_isize(MAX_PIXELS_WIDE as isize));
+            set_value(&descriptor, ns_string!("maxPixelsHigh"), &NSNumber::new_isize(MAX_PIXELS_HIGH as isize));
+            // See `panel_millimetres` for why the size is what it is.
+            let (width, height) = panel_millimetres(shape);
+            // SAFETY: an NSValue can hold any CGSize.
+            let size = unsafe { NSValue::valueWithSize(CGSize { width, height }) };
+            set_value(&descriptor, ns_string!("sizeInMillimeters"), &size);
+            set_value(&descriptor, ns_string!("vendorID"), &NSNumber::new_u32(VENDOR_ID));
+            set_value(&descriptor, ns_string!("productID"), &NSNumber::new_isize(1));
+            set_value(&descriptor, ns_string!("serialNum"), &NSNumber::new_isize(1));
+            let queue: &AnyObject = DispatchQueue::main().as_ref();
+            set_value(&descriptor, ns_string!("queue"), queue);
+            // SAFETY: the class is a subclass of NSObject (checked above) with an
+            // `initWithDescriptor:` (`virtual_displays_available`) that takes the descriptor made
+            // here and gives the display, retained, or nothing.
+            unsafe {
+                let allocated: Allocated<NSObject> = msg_send![classes.display, alloc];
+                msg_send![allocated, initWithDescriptor: &*descriptor]
+            }
+        });
+        let made = made?;
+        let display_id = made
+            .valueForKey(ns_string!("displayID"))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .map_or(0, |number| number.as_u32());
+        // (Giving up here lets go of the object, and the display goes with it.)
+        if display_id == 0 || !apply_settings(&classes, shape, &made, main) {
+            return None;
+        }
+        Some(Self { classes, object: MainThreadBound::new(made, main), display_id, shape })
+    }
+
+    /// Give the display a new size, sharpness or refresh rate. It stays the same display (same
+    /// ID, same place in the arrangement); windows on it are moved to fit by the system, as when
+    /// a monitor's resolution is changed in System Settings.
+    fn apply(&mut self, new_shape: Shape, main: MainThreadMarker) -> bool {
+        if !apply_settings(&self.classes, new_shape, self.object.get(main), main) {
+            return false;
+        }
+        self.shape = new_shape;
+        true
+    }
+
+    /// The mode the display is in, if it is there.
+    fn mode(&self) -> Option<Mode> {
+        if !CGDisplayIsOnline(self.display_id) {
+            return None;
+        }
+        current_mode(self.display_id)
+    }
+
+    /// Whether the display is there with the size and sharpness asked for. (The refresh rate is
+    /// worth having but not worth giving the display up for.)
+    fn has_wanted_size(&self) -> bool {
+        self.mode().is_some_and(|mode| mode.has_size_of(self.shape))
+    }
+
+    /// Whether the display has come up in exactly the mode asked for.
+    fn is_settled(&self) -> bool {
+        self.mode().is_some_and(|mode| mode.is(self.shape))
+    }
+
+    /// Switch to the mode asked for, if the system chose another of the ones on offer (the plain,
+    /// non-Retina variant of the same size, or 60 Hz). False if that mode isn't on offer (yet).
+    fn select_wanted_mode(&self, _main: MainThreadMarker) -> bool {
+        if !CGDisplayIsOnline(self.display_id) {
+            return false;
+        }
+        let Some(on_offer) = modes_on_offer(self.display_id) else { return false };
+        let Some(wanted) = on_offer.iter().find(|mode| Mode::of(mode).is(self.shape)) else { return false };
+        let mut config: CGDisplayConfigRef = ptr::null_mut();
+        // SAFETY: `config` is a place for the configuration begun here; it is used only if one
+        // was begun, with a display mode that is alive, and completed (which ends it) once.
+        unsafe {
+            if CGBeginDisplayConfiguration(&mut config) != CGError::Success {
+                return false;
+            }
+            CGConfigureDisplayWithDisplayMode(config, self.display_id, Some(wanted), None);
+            CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly) == CGError::Success
+        }
+    }
+}
+
+/// Give `display` (a `CGVirtualDisplay`) the modes and sharpness of `shape`.
+fn apply_settings(classes: &Classes, shape: Shape, display: &NSObject, _main: MainThreadMarker) -> bool {
+    if !can_hold(shape) {
+        return false;
+    }
+    autoreleasepool(|_| {
+        let mut modes: Vec<Retained<AnyObject>> = Vec::new();
+        for rate in mode_rates(shape.refresh_rate) {
+            // SAFETY: `initWithWidth:height:refreshRate:` is there (`virtual_displays_available`)
+            // and takes two unsigned 32-bit numbers and a double, as given, and returns the mode,
+            // retained, or nothing.
+            let mode: Option<Retained<AnyObject>> = unsafe {
+                let allocated: Allocated<AnyObject> = msg_send![classes.mode, alloc];
+                msg_send![
+                    allocated,
+                    initWithWidth: shape.points_wide as u32,
+                    height: shape.points_high as u32,
+                    refreshRate: rate as f64,
+                ]
+            };
+            let Some(mode) = mode else { return false };
+            modes.push(mode);
+        }
+        // SAFETY: the class is a subclass of NSObject (`Classes::find`), so `alloc` and `init`
+        // give an NSObject or nothing.
+        let settings: Option<Retained<NSObject>> = unsafe {
+            let allocated: Allocated<NSObject> = msg_send![classes.settings, alloc];
+            msg_send![allocated, init]
+        };
+        let Some(settings) = settings else { return false };
+        set_value(&settings, ns_string!("hiDPI"), &NSNumber::new_isize(if shape.hi_dpi { 1 } else { 0 }));
+        set_value(&settings, ns_string!("modes"), &NSArray::from_retained_slice(&modes));
+        // SAFETY: `display` is a CGVirtualDisplay, whose `applySettings:`
+        // (`virtual_displays_available`) takes the settings made here and returns a BOOL.
+        unsafe { msg_send![display, applySettings: &*settings] }
+    })
+}
+
+// MARK: The manager
+
+/// Decides which display a viewer is shown, and owns the one made for it.
+pub struct HostDisplayManager {
+    state: Mutex<State>,
+    /// Testing: leave the other displays alone (the display made for the viewer becomes an extra,
+    /// empty desktop beside them) instead of making them mirror it. A Mac whose screens are in
+    /// use by the person running the test should not have them taken over.
+    leaves_other_displays_alone: AtomicBool,
+}
+
+struct State {
+    display: Option<VirtualDisplay>,
+    /// Sessions being shown the display. (One at a time, but the one leaving and the one arriving overlap.)
+    users: HashSet<u64>,
+    mirrored: Vec<CGDirectDisplayID>,
+    /// The number of the linger that is to remove the display, while one is waiting. Called off
+    /// by taking the number away: one whose number is no longer here does nothing.
+    removal: Option<u64>,
+    /// The number of the look at the displays that follows a change to them, likewise.
+    review: Option<u64>,
+    /// The number last given to a linger or a review.
+    timers: u64,
+    watching: bool,
+    sharing: bool,
+}
+
+impl State {
+    /// The display made here, if it is still the one with this ID.
+    fn made(&self, id: CGDirectDisplayID) -> Option<&VirtualDisplay> {
+        self.display.as_ref().filter(|display| display.display_id == id)
+    }
+
+    fn next_timer(&mut self) -> u64 {
+        self.timers += 1;
+        self.timers
+    }
+}
+
+/// The display currently made for a viewer, readable from any thread (0 = none).
+static CURRENT_ID: AtomicU32 = AtomicU32::new(0);
+
+const _: () = {
+    const fn sendable<T: Send + Sync>() {}
+    sendable::<HostDisplayManager>();
+};
+
+impl HostDisplayManager {
+    pub fn shared() -> &'static HostDisplayManager {
+        static SHARED: OnceLock<HostDisplayManager> = OnceLock::new();
+        SHARED.get_or_init(|| HostDisplayManager {
+            state: Mutex::new(State {
+                display: None,
+                users: HashSet::new(),
+                mirrored: Vec::new(),
+                removal: None,
+                review: None,
+                timers: 0,
+                watching: false,
+                sharing: true,
+            }),
+            leaves_other_displays_alone: AtomicBool::new(std::env::var_os("REMOTEMAC_DISPLAY_EXTEND").is_some()),
+        })
+    }
+
+    /// Whether this system can make displays at all.
+    pub fn is_available() -> bool {
+        virtual_displays_available()
+    }
+
+    /// The display made for a viewer, if there is one now (0 if not).
+    pub fn current_id() -> u32 {
+        CURRENT_ID.load(Ordering::SeqCst)
+    }
+
+    /// Whether the host's other displays are left alone when a display is made for a viewer,
+    /// instead of being made to mirror it (testing; on from the start if `REMOTEMAC_DISPLAY_EXTEND`
+    /// is in the environment).
+    pub fn leaves_other_displays_alone(&self) -> bool {
+        self.leaves_other_displays_alone.load(Ordering::SeqCst)
+    }
+
+    pub fn set_leaves_other_displays_alone(&self, on: bool) {
+        self.leaves_other_displays_alone.store(on, Ordering::SeqCst);
+    }
+
+    /// Decide which display `session`'s viewer is shown, making or reshaping one to fit
+    /// `request` if that is what it asks for (see `RemoteDisplayChoice`). Returns the display to
+    /// capture; `None`: this Mac's main display. Called when a session starts and whenever its
+    /// viewer asks for something different.
+    ///
+    /// `will_switch` is called first, on the calling thread, if the desktop is about to move from
+    /// one display to another — one being made, or one no longer wanted being removed. With no
+    /// monitor attached the two are never there together (the system's stand-in goes when a
+    /// display appears and only returns once it has gone), so a capture cannot be pointed from one
+    /// to the other: it has to stop, and start again after.
+    ///
+    /// Takes a moment (the system has to settle on the new arrangement): not for the main thread,
+    /// which has to be running its run loop meanwhile.
+    pub fn prepare(&self, request: &VideoRequest, session: u64, will_switch: &mut dyn FnMut()) -> Option<u32> {
+        let began = Instant::now();
+        let request = *request;
+        match main_step(move |state, main| begin(state, &request, session, main)) {
+            Begun::Decided(display) => display,
+            Begun::RemovingToShowOwn { shown } => {
+                if shown {
+                    will_switch();
+                }
+                self.state().users.remove(&session);
+                for _ in 0..60 {
+                    // An earlier session is still leaving.
+                    let leaving = !self.state().users.is_empty();
+                    if leaving {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                wait_for_own_desktop(main_step(
+                    |state, main| if state.users.is_empty() { remove(state, main) } else { None },
+                ));
+                None
+            }
+            Begun::Reshaping { id, shape } => {
+                settle(id);
+                main_step(move |state, _| {
+                    if state.made(id).is_some_and(|display| display.has_wanted_size()) {
+                        info!("display: now {} ({:.0} ms)", describe(id), milliseconds_since(began));
+                    } else {
+                        // Still the viewer's display, and still shown: the stream is scaled to the window as for any other.
+                        error!("display: asked for {shape:?}, got {}", describe(id));
+                    }
+                    state.users.insert(session);
+                });
+                Some(id)
+            }
+            Begun::Making(shape) => {
+                will_switch();
+                make(shape, session, began)
+            }
+        }
+    }
+
+    /// `session` is over. The display made for its viewer may stay for the viewer's return.
+    pub fn release(&self, session: u64) {
+        {
+            let mut state = self.state();
+            state.users.remove(&session);
+            if state.display.is_none() || !state.users.is_empty() {
+                return;
+            }
+        }
+        let removed = main_step(move |state, main| {
+            // (On the way to the main thread the display may have gone, or found another viewer.)
+            if state.display.is_none() || !state.users.is_empty() {
+                return None;
+            }
+            if !state.sharing {
+                return remove(state, main);
+            }
+            // With no monitor attached, keep it: see `LINGER`.
+            if !host_has_own_monitor(&other_displays(state)) || state.removal.is_some() {
+                return None;
+            }
+            let number = state.next_timer();
+            state.removal = Some(number);
+            later_on_main(LINGER, move |state, main| {
+                if state.removal != Some(number) || !state.users.is_empty() {
+                    return;
+                }
+                state.removal = None;
+                remove_now(state, main);
+            });
+            None
+        });
+        wait_for_own_desktop(removed);
+    }
+
+    /// The host has been switched on or off: off, nothing made here outlives it.
+    pub fn set_sharing(&self, on: bool) {
+        {
+            let mut state = self.state();
+            state.sharing = on;
+            if on || !state.users.is_empty() || state.display.is_none() {
+                return;
+            }
+        }
+        main_step(|state, main| {
+            if state.users.is_empty() {
+                remove_now(state, main);
+            }
+        });
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Do `work` on the main thread with the manager's state, and wait for what it returns: one
+/// uninterrupted run of what the Swift does on the main actor between two `await`s. (Never called
+/// with the state locked: the main thread would wait for it for ever.)
+fn main_step<R: Send + 'static>(work: impl FnOnce(&mut State, MainThreadMarker) -> R + Send + 'static) -> R {
+    let outcome = on_main_sync(move || {
+        // A panic is brought back to the thread that asked, rather than unwinding into libdispatch.
+        catch_unwind(AssertUnwindSafe(move || {
+            let main = MainThreadMarker::new().expect("on_main_sync to do its work on the main thread");
+            work(&mut HostDisplayManager::shared().state(), main)
+        }))
+    });
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// Do `work` on the main thread with the manager's state once `delay` has passed (at its next
+/// turn, if none), without waiting for it.
+fn later_on_main(delay: Duration, work: impl FnOnce(&mut State, MainThreadMarker) + Send + 'static) {
+    let work = move || {
+        // A panic must not unwind into libdispatch.
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            if let Some(main) = MainThreadMarker::new() {
+                work(&mut HostDisplayManager::shared().state(), main);
+            }
+        }));
+        if outcome.is_err() {
+            error!("display: something went wrong looking after the display made for the viewer");
+        }
+    };
+    if delay.is_zero() {
+        on_main(work);
+    } else {
+        let _ = DispatchQueue::main().after(DispatchTime::NOW.time(delay.as_nanos() as i64), work);
+    }
+}
+
+fn milliseconds_since(began: Instant) -> f64 {
+    began.elapsed().as_secs_f64() * 1000.0
+}
+
+fn set_current(state: &mut State, display: Option<VirtualDisplay>, _main: MainThreadMarker) {
+    let id = display.as_ref().map_or(0, |display| display.display_id);
+    state.display = display;
+    CURRENT_ID.store(id, Ordering::SeqCst);
+}
+
+fn other_displays(state: &State) -> Vec<CGDirectDisplayID> {
+    let made = state.display.as_ref().map(|display| display.display_id);
+    online_displays().into_iter().filter(|&id| Some(id) != made).collect()
+}
+
+// MARK: Sessions
+
+/// How far `prepare` got in its first step on the main thread.
+enum Begun {
+    /// That was all: the display to show (`None`: this Mac's own).
+    Decided(Option<CGDirectDisplayID>),
+    /// This Mac's own is to be shown, and the display made earlier has to go first. `shown`: this
+    /// session is being shown it now.
+    RemovingToShowOwn { shown: bool },
+    /// The display made earlier has been given a new shape, and has to settle.
+    Reshaping { id: CGDirectDisplayID, shape: Shape },
+    /// A display of this shape is to be made.
+    Making(Shape),
+}
+
+fn begin(state: &mut State, request: &VideoRequest, session: u64, main: MainThreadMarker) -> Begun {
+    let others = other_displays(state);
+    let can_make = virtual_displays_available();
+    let wanted = shape_wanted(request, can_make, || host_has_own_monitor(&others));
+    let existing = state.display.as_ref().map(|display| display.shape);
+    let step = first_step(wanted, existing, state.users.contains(&session));
+    match step {
+        FirstStep::ShowOwn | FirstStep::RemoveThenShowOwn { .. } => {
+            info!(
+                "display: showing this Mac's own ({}; asked for {:?}, can make one: {can_make}, viewer scale {})",
+                describe_all(&others),
+                request.display,
+                request.viewport_scale,
+            );
+        }
+        FirstStep::Keep | FirstStep::Reshape(_) | FirstStep::Make(_) => state.removal = None,
+    }
+    match step {
+        FirstStep::ShowOwn => Begun::Decided(None),
+        FirstStep::RemoveThenShowOwn { shown } => Begun::RemovingToShowOwn { shown },
+        FirstStep::Keep | FirstStep::Reshape(_) => {
+            let Some(existing) = state.display.as_mut() else { return Begun::Decided(None) };
+            let id = existing.display_id;
+            if let FirstStep::Reshape(shape) = step {
+                if !existing.apply(shape, main) {
+                    error!("display: could not change the viewer's display to {shape:?}; showing this Mac's own");
+                    return Begun::Decided(None);
+                }
+                return Begun::Reshaping { id, shape };
+            }
+            state.users.insert(session);
+            Begun::Decided(Some(id))
+        }
+        FirstStep::Make(shape) => {
+            info!("display: making one for the viewer ({shape:?}); this Mac has {}", describe_all(&others));
+            Begun::Making(shape)
+        }
+    }
+}
+
+/// The rest of `prepare` when there is no display yet (and `will_switch` has been called).
+fn make(shape: Shape, session: u64, began: Instant) -> Option<CGDirectDisplayID> {
+    let id = main_step(move |state, main| {
+        let Some(fresh) = VirtualDisplay::new(shape, main) else {
+            error!("display: could not make a display for the viewer; showing this Mac's own");
+            return None;
+        };
+        let id = fresh.display_id;
+        set_current(state, Some(fresh), main);
+        Some(id)
+    })?;
+    settle(id);
+
+    /// How the new display came up.
+    enum CameUp {
+        /// Not as asked: it has been removed (if it was still there to remove).
+        Wrong(Option<CGDirectDisplayID>),
+        /// As asked, with nothing else to see to.
+        Ready,
+        /// As asked, and these other displays have been told to show its picture.
+        Mirrored(Vec<CGDirectDisplayID>),
+    }
+    let came_up = main_step(move |state, main| {
+        if !state.made(id).is_some_and(|fresh| fresh.has_wanted_size()) {
+            error!(
+                "display: the display made for the viewer did not come up as asked ({}); showing this Mac's own",
+                describe(id)
+            );
+            return CameUp::Wrong(remove(state, main));
+        }
+        // The viewer has to be looking at the desktop, not at an empty extra screen beside it.
+        // With no monitor attached the new display is the only one and there is nothing to do.
+        // Otherwise whatever else is there shows the same picture for as long as the viewer stays.
+        let remaining = other_displays(state);
+        if !remaining.is_empty() && !HostDisplayManager::shared().leaves_other_displays_alone() {
+            mirror(state, &remaining, id, main);
+            return CameUp::Mirrored(remaining);
+        }
+        finish(state, id, &remaining, session, began, main);
+        CameUp::Ready
+    });
+    let remaining = match came_up {
+        CameUp::Wrong(removed) => {
+            wait_for_own_desktop(removed);
+            return None;
+        }
+        CameUp::Ready => return Some(id),
+        CameUp::Mirrored(remaining) => remaining,
+    };
+
+    thread::sleep(Duration::from_millis(400));
+    settle(id);
+    let became_desktop = main_step(move |state, main| {
+        let desktop = CGMainDisplayID();
+        if !shows_desktop(id, desktop, CGDisplayMirrorsDisplay(desktop))
+            || !state.made(id).is_some_and(|fresh| fresh.has_wanted_size())
+        {
+            error!(
+                "display: the display made for the viewer did not become the desktop (main is {}); showing this Mac's own",
+                describe(desktop)
+            );
+            return Err(remove(state, main));
+        }
+        finish(state, id, &remaining, session, began, main);
+        Ok(())
+    });
+    match became_desktop {
+        Ok(()) => Some(id),
+        Err(removed) => {
+            wait_for_own_desktop(removed);
+            None
+        }
+    }
+}
+
+/// The display made for `session`'s viewer is up and is the desktop.
+fn finish(
+    state: &mut State,
+    id: CGDirectDisplayID,
+    remaining: &[CGDirectDisplayID],
+    session: u64,
+    began: Instant,
+    main: MainThreadMarker,
+) {
+    watch_for_monitors(state, main);
+    info!(
+        "display: made {} in {:.0} ms; also present: {}",
+        describe(id),
+        milliseconds_since(began),
+        describe_all(remaining)
+    );
+    state.users.insert(session);
+}
+
+fn remove_now(state: &mut State, main: MainThreadMarker) {
+    state.removal = None;
+    if state.display.is_none() {
+        return;
+    }
+    // Give the other displays their own picture back before the one they follow goes away.
+    if !state.mirrored.is_empty() {
+        let mut config: CGDisplayConfigRef = ptr::null_mut();
+        // SAFETY: `config` is a place for the configuration begun here; it is used only if one
+        // was begun, and completed (which ends it) once.
+        unsafe {
+            if CGBeginDisplayConfiguration(&mut config) == CGError::Success {
+                for &id in &state.mirrored {
+                    if CGDisplayIsOnline(id) {
+                        CGConfigureDisplayMirrorOfDisplay(config, id, kCGNullDirectDisplay);
+                    }
+                }
+                CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly);
+            }
+        }
+        state.mirrored.clear();
+    }
+    set_current(state, None, main); // the last reference: the display goes with it
+    info!("display: removed the display made for the viewer");
+}
+
+/// Remove the display, if there is one, and say which it was: the first half of removing it and
+/// waiting until this Mac's own is the desktop again (`wait_for_own_desktop` is the other, and is
+/// not for the main thread).
+fn remove(state: &mut State, main: MainThreadMarker) -> Option<CGDirectDisplayID> {
+    let old = state.display.as_ref()?.display_id;
+    remove_now(state, main);
+    Some(old)
+}
+
+/// After `remove`: wait until this Mac's own is the desktop again (with no monitor attached, the
+/// system brings its stand-in back a moment after the last display goes).
+fn wait_for_own_desktop(removed: Option<CGDirectDisplayID>) {
+    let Some(old) = removed else { return };
+    for _ in 0..100 {
+        let back = on_main_sync(move || {
+            own_desktop_is_back(old, CGDisplayIsOnline(old), CGMainDisplayID(), online_displays().len())
+        });
+        if back {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn mirror(state: &mut State, others: &[CGDirectDisplayID], master: CGDirectDisplayID, _main: MainThreadMarker) {
+    let mut config: CGDisplayConfigRef = ptr::null_mut();
+    // SAFETY: `config` is a place for the configuration begun here; it is used only if one was
+    // begun, and completed (which ends it) once.
+    let done = unsafe {
+        if CGBeginDisplayConfiguration(&mut config) != CGError::Success {
+            return;
+        }
+        for &id in others {
+            CGConfigureDisplayMirrorOfDisplay(config, id, master);
+        }
+        // For this app only: the arrangement is the user's again the moment the app goes away, however it goes.
+        CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly) == CGError::Success
+    };
+    if done {
+        state.mirrored = others.to_vec();
+    } else {
+        error!("display: could not make the other displays follow the viewer's");
+    }
+}
+
+/// Wait for the window server to bring the display up in the mode asked for (normally a few tens
+/// of milliseconds). If it has had time to and is in another of the modes on offer — the same
+/// size at one pixel per point, or 60 Hz — switch it; and once more, later, if that didn't take.
+fn settle(id: CGDirectDisplayID) {
+    let mut nudges = 0;
+    for attempt in 0..150 {
+        let nudge = nudge_is_due(nudges, attempt);
+        let (settled, nudged) = main_step(move |state, main| match state.made(id) {
+            // The manager has let go of it meanwhile: there is nothing left to wait for.
+            None => (true, false),
+            Some(display) if display.is_settled() => (true, false),
+            Some(display) => (false, nudge && display.select_wanted_mode(main)),
+        });
+        if settled {
+            return;
+        }
+        if nudged {
+            nudges += 1;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+// MARK: A monitor is plugged in
+
+/// A display kept between sessions because this Mac had no monitor must not stay once it gets
+/// one: it would be an invisible second screen for windows to get lost on.
+fn watch_for_monitors(state: &mut State, _main: MainThreadMarker) {
+    if state.watching {
+        return;
+    }
+    state.watching = true;
+    // SAFETY: the callback is a function that is there for as long as the program is, takes no
+    // context, and lets no panic out.
+    unsafe { CGDisplayRegisterReconfigurationCallback(Some(displays_reconfigured), ptr::null_mut()) };
+}
+
+/// What CoreGraphics calls, once before and once after each change to a display. (Unsafe only
+/// because that is the type a callback has: nothing it is given is touched.)
+unsafe extern "C-unwind" fn displays_reconfigured(
+    _display: CGDirectDisplayID,
+    flags: CGDisplayChangeSummaryFlags,
+    _user_info: *mut c_void,
+) {
+    // A panic must not unwind into CoreGraphics.
+    let _ = catch_unwind(|| {
+        if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
+            return;
+        }
+        later_on_main(Duration::ZERO, |state, _| displays_changed(state));
+    });
+}
+
+fn displays_changed(state: &mut State) {
+    if state.display.is_none() || !state.users.is_empty() || state.removal.is_some() {
+        return;
+    }
+    // (A look still waiting from an earlier change is called off: this one's number replaces its.)
+    let number = state.next_timer();
+    state.review = Some(number);
+    // Let the arrangement settle first.
+    later_on_main(REVIEW_DELAY, move |state, main| {
+        if state.review != Some(number) {
+            return;
+        }
+        if state.display.is_none() || !state.users.is_empty() || state.removal.is_some() {
+            return;
+        }
+        let others = other_displays(state);
+        if !host_has_own_monitor(&others) {
+            return;
+        }
+        info!("display: this Mac has a monitor now ({})", describe_all(&others));
+        remove_now(state, main);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2::encode::{Encode, Encoding};
+    use objc2::runtime::{Bool, Sel};
+
+    use super::*;
+
+    fn shape(points_wide: usize, points_high: usize, hi_dpi: bool, refresh_rate: usize) -> Shape {
+        Shape { points_wide, points_high, hi_dpi, refresh_rate }
+    }
+
+    fn request(choice: RemoteDisplayChoice, width: u16, height: u16, scale: u8, fps: u8) -> VideoRequest {
+        let mut request = VideoRequest::new(width, height);
+        request.display = choice;
+        request.viewport_scale = scale;
+        request.max_fps = fps;
+        request
+    }
+
+    const BUILT_IN: Attached = Attached { built_in: true, vendor: 0x610 };
+    const MONITOR: Attached = Attached { built_in: false, vendor: 0x10AC };
+    const STAND_IN: Attached = Attached { built_in: false, vendor: UNKNOWN_VENDOR };
+    const NAMELESS: Attached = Attached { built_in: false, vendor: 0 };
+
+    fn never() -> bool {
+        panic!("the graphics hardware should not have been asked")
+    }
+
+    #[test]
+    fn constants_are_the_swifts() {
+        assert_eq!((MAX_PIXELS_WIDE, MAX_PIXELS_HIGH), (7680, 4320));
+        assert_eq!(VENDOR_ID, u32::from_be_bytes([0, 0, b'R', b'M']));
+        assert_eq!(UNKNOWN_VENDOR, u32::from_be_bytes(*b"unkn"));
+        assert_eq!(LINGER, Duration::from_secs(20));
+        assert_eq!(REVIEW_DELAY, Duration::from_secs_f64(1.5));
+        assert_eq!(DISPLAY_NAME, "RemoteMac Display");
+    }
+
+    #[test]
+    fn a_mac_with_nothing_attached_has_no_monitor() {
+        assert!(!has_own_monitor(&[], never));
+    }
+
+    #[test]
+    fn a_built_in_display_is_a_monitor_whatever_else_is_there() {
+        assert!(has_own_monitor(&[BUILT_IN], never));
+        assert!(has_own_monitor(&[STAND_IN, BUILT_IN], never));
+        // Even one that names no maker.
+        assert!(has_own_monitor(&[Attached { built_in: true, vendor: 0 }], never));
+    }
+
+    #[test]
+    fn displays_that_name_no_maker_are_stand_ins() {
+        assert!(!has_own_monitor(&[STAND_IN], never));
+        assert!(!has_own_monitor(&[NAMELESS], never));
+        assert!(!has_own_monitor(&[STAND_IN, NAMELESS], never));
+    }
+
+    #[test]
+    fn a_single_named_display_is_a_monitor_unless_the_graphics_say_nothing_is_plugged_in() {
+        assert!(has_own_monitor(&[MONITOR], || false));
+        assert!(!has_own_monitor(&[MONITOR], || true));
+    }
+
+    #[test]
+    fn several_displays_with_a_named_one_among_them_are_monitors_without_asking_the_graphics() {
+        assert!(has_own_monitor(&[MONITOR, MONITOR], never));
+        assert!(has_own_monitor(&[MONITOR, STAND_IN], never));
+    }
+
+    #[test]
+    fn the_hosts_own_display_is_shown_when_asked_for() {
+        let request = request(RemoteDisplayChoice::HostsOwn, 2880, 1800, 2, 120);
+        assert_eq!(shape_wanted(&request, true, never), None);
+    }
+
+    #[test]
+    fn a_matched_display_is_made_whatever_the_host_has() {
+        let request = request(RemoteDisplayChoice::Matched, 2880, 1800, 2, 120);
+        assert_eq!(shape_wanted(&request, true, never), Some(shape(1440, 900, true, 120)));
+    }
+
+    #[test]
+    fn automatic_makes_a_display_only_for_a_host_with_no_monitor() {
+        let request = request(RemoteDisplayChoice::Automatic, 2880, 1800, 2, 60);
+        assert_eq!(shape_wanted(&request, true, || true), None);
+        assert_eq!(shape_wanted(&request, true, || false), Some(shape(1440, 900, true, 60)));
+    }
+
+    #[test]
+    fn nothing_is_made_where_nothing_can_be() {
+        let request = request(RemoteDisplayChoice::Matched, 2880, 1800, 2, 120);
+        assert_eq!(shape_wanted(&request, false, never), None);
+        let request = request_with(request, RemoteDisplayChoice::Automatic);
+        assert_eq!(shape_wanted(&request, false, || false), None);
+    }
+
+    fn request_with(mut request: VideoRequest, choice: RemoteDisplayChoice) -> VideoRequest {
+        request.display = choice;
+        request
+    }
+
+    #[test]
+    fn nothing_is_made_for_a_viewer_that_does_not_say_how_sharp_its_screen_is() {
+        // An older viewer: no scale.
+        let request = request(RemoteDisplayChoice::Matched, 2880, 1800, 0, 60);
+        assert_eq!(shape_wanted(&request, true, never), None);
+        // Or a window too small to say anything by.
+        let request = request_with(VideoRequest::new(32, 32), RemoteDisplayChoice::Matched);
+        assert_eq!(shape_wanted(&request, true, never), None);
+    }
+
+    #[test]
+    fn the_shape_wanted_is_within_what_a_display_here_can_hold() {
+        for (width, height, scale, fps) in
+            [(2880, 1800, 2, 120), (1280, 720, 1, 60), (200, 200, 2, 30), (16000, 9000, 2, 240), (16000, 2000, 1, 90)]
+        {
+            let request = request(RemoteDisplayChoice::Matched, width, height, scale, fps);
+            let wanted = shape_wanted(&request, true, never).expect("a shape");
+            assert!(can_hold(wanted), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_step_follows_what_is_wanted_and_what_is_there() {
+        let a = shape(1440, 900, true, 120);
+        let b = shape(1440, 900, true, 60);
+        assert_eq!(first_step(None, None, false), FirstStep::ShowOwn);
+        assert_eq!(first_step(None, None, true), FirstStep::ShowOwn);
+        assert_eq!(first_step(None, Some(a), false), FirstStep::RemoveThenShowOwn { shown: false });
+        assert_eq!(first_step(None, Some(a), true), FirstStep::RemoveThenShowOwn { shown: true });
+        assert_eq!(first_step(Some(a), Some(a), false), FirstStep::Keep);
+        assert_eq!(first_step(Some(a), Some(a), true), FirstStep::Keep);
+        assert_eq!(first_step(Some(b), Some(a), true), FirstStep::Reshape(b));
+        assert_eq!(first_step(Some(b), Some(a), false), FirstStep::Reshape(b));
+        assert_eq!(first_step(Some(a), None, false), FirstStep::Make(a));
+    }
+
+    #[test]
+    fn sixty_hertz_is_offered_beside_a_faster_rate() {
+        assert_eq!(mode_rates(120), [120, 60]);
+        assert_eq!(mode_rates(90), [90, 60]);
+        assert_eq!(mode_rates(60), [60]);
+    }
+
+    #[test]
+    fn a_display_holds_what_fits_in_its_pixels_and_is_big_enough_to_use() {
+        assert!(can_hold(shape(3840, 2160, true, 60)));
+        assert!(!can_hold(shape(3841, 2160, true, 60)));
+        assert!(!can_hold(shape(3840, 2161, true, 60)));
+        assert!(can_hold(shape(7680, 4320, false, 60)));
+        assert!(!can_hold(shape(7682, 4320, false, 60)));
+        assert!(can_hold(shape(320, 200, false, 60)));
+        assert!(!can_hold(shape(319, 200, false, 60)));
+        assert!(!can_hold(shape(320, 199, false, 60)));
+    }
+
+    #[test]
+    fn the_panel_claimed_has_110_points_to_the_inch() {
+        let (width, height) = panel_millimetres(shape(1100, 550, true, 60));
+        assert!((width - 254.0).abs() < 1e-9 && (height - 127.0).abs() < 1e-9, "{width} x {height}");
+        let (width, height) = panel_millimetres(shape(1440, 900, false, 60));
+        assert_eq!((width, height), (1440.0 * 25.4 / 110.0, 900.0 * 25.4 / 110.0));
+    }
+
+    #[test]
+    fn a_mode_is_judged_by_size_and_sharpness_and_then_by_rate() {
+        let wanted = shape(1440, 900, true, 120);
+        let exact =
+            Mode { points_wide: 1440, points_high: 900, pixels_wide: 2880, pixels_high: 1800, refresh_rate: 120.0 };
+        assert!(exact.has_size_of(wanted) && exact.is(wanted));
+        let slower = Mode { refresh_rate: 60.0, ..exact };
+        assert!(slower.has_size_of(wanted) && !slower.is(wanted));
+        let nearly = Mode { refresh_rate: 119.88, ..exact };
+        assert!(nearly.is(wanted));
+        let off_by_one = Mode { refresh_rate: 121.0, ..exact };
+        assert!(!off_by_one.is(wanted));
+        // The plain variant of the same size: one pixel per point.
+        let plain = Mode { pixels_wide: 1440, pixels_high: 900, ..exact };
+        assert!(!plain.has_size_of(wanted) && !plain.is(wanted));
+        // Twice the size at one pixel per point: what comes up when the panel claimed is wrong.
+        let doubled = Mode { points_wide: 2880, points_high: 1800, ..exact };
+        assert!(!doubled.has_size_of(wanted));
+        let shorter = Mode { points_high: 899, ..exact };
+        assert!(!shorter.has_size_of(wanted));
+    }
+
+    #[test]
+    fn a_display_that_does_not_settle_is_nudged_twice() {
+        // The loop of `settle`, with a display that never settles and takes every nudge.
+        let mut nudges = 0;
+        let mut nudged_at = Vec::new();
+        for attempt in 0..150 {
+            if nudge_is_due(nudges, attempt) {
+                nudges += 1;
+                nudged_at.push(attempt);
+            }
+        }
+        assert_eq!(nudged_at, [8, 58]);
+        // One that isn't on offer yet is asked for again at every look until it is.
+        assert!(nudge_is_due(0, 8) && nudge_is_due(0, 9) && nudge_is_due(0, 149));
+        assert!(!nudge_is_due(0, 7) && !nudge_is_due(1, 57) && !nudge_is_due(2, 149));
+    }
+
+    #[test]
+    fn the_made_display_is_the_desktop_when_it_is_main_or_main_mirrors_it() {
+        assert!(shows_desktop(7, 7, 0));
+        assert!(shows_desktop(7, 1, 7));
+        assert!(!shows_desktop(7, 1, 0));
+        assert!(!shows_desktop(7, 1, 2));
+    }
+
+    #[test]
+    fn the_hosts_own_desktop_is_back_when_the_old_display_has_gone_and_another_is_there() {
+        assert!(own_desktop_is_back(7, false, 1, 1));
+        assert!(!own_desktop_is_back(7, true, 1, 2));
+        assert!(!own_desktop_is_back(7, false, 7, 1));
+        assert!(!own_desktop_is_back(7, false, 1, 0));
+    }
+
+    #[test]
+    fn a_timer_is_called_off_by_taking_its_number_away() {
+        let mut state = State {
+            display: None,
+            users: HashSet::new(),
+            mirrored: Vec::new(),
+            removal: None,
+            review: None,
+            timers: 0,
+            watching: false,
+            sharing: true,
+        };
+        let first = state.next_timer();
+        let second = state.next_timer();
+        assert_ne!(first, second);
+        state.removal = Some(second);
+        assert_ne!(state.removal, Some(first));
+        assert!(state.made(1).is_none());
+    }
+
+    // Stand-ins for the private classes, with the same methods taking the same types (see
+    // `the_private_classes_take_what_they_are_sent`), that write down what they are sent: making
+    // and reshaping a display runs here for real, short of there being a display.
+
+    static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static STAND_IN_ID: AtomicU32 = AtomicU32::new(0);
+    static STAND_IN_APPLIES: AtomicBool = AtomicBool::new(true);
+    static STAND_IN_MODES: AtomicBool = AtomicBool::new(true);
+
+    fn note(line: String) {
+        SENT.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+    }
+
+    fn sent() -> Vec<String> {
+        std::mem::take(&mut *SENT.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    objc2::define_class!(
+        // SAFETY: NSObject asks nothing of its subclasses, and this one has no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "RemoteMacTestDisplayDescriptor"]
+        struct StandInDescriptor;
+
+        impl StandInDescriptor {
+            #[unsafe(method(setName:))]
+            fn set_name(&self, name: &NSString) {
+                note(format!("descriptor name {name}"));
+            }
+
+            #[unsafe(method(setMaxPixelsWide:))]
+            fn set_max_pixels_wide(&self, pixels: u32) {
+                note(format!("descriptor maxPixelsWide {pixels}"));
+            }
+
+            #[unsafe(method(setMaxPixelsHigh:))]
+            fn set_max_pixels_high(&self, pixels: u32) {
+                note(format!("descriptor maxPixelsHigh {pixels}"));
+            }
+
+            #[unsafe(method(setSizeInMillimeters:))]
+            fn set_size_in_millimeters(&self, size: CGSize) {
+                note(format!("descriptor sizeInMillimeters {:.3} x {:.3}", size.width, size.height));
+            }
+
+            #[unsafe(method(setVendorID:))]
+            fn set_vendor_id(&self, id: u32) {
+                note(format!("descriptor vendorID {id:#x}"));
+            }
+
+            #[unsafe(method(setProductID:))]
+            fn set_product_id(&self, id: u32) {
+                note(format!("descriptor productID {id}"));
+            }
+
+            #[unsafe(method(setSerialNum:))]
+            fn set_serial_num(&self, number: u32) {
+                note(format!("descriptor serialNum {number}"));
+            }
+
+            #[unsafe(method(setQueue:))]
+            fn set_queue(&self, queue: &AnyObject) {
+                let main: &AnyObject = DispatchQueue::main().as_ref();
+                note(format!("descriptor queue {}", if ptr::eq(queue, main) { "main" } else { "another" }));
+            }
+        }
+    );
+
+    objc2::define_class!(
+        // SAFETY: NSObject asks nothing of its subclasses, and this one has no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "RemoteMacTestDisplayMode"]
+        struct StandInMode;
+
+        impl StandInMode {
+            #[unsafe(method_id(initWithWidth:height:refreshRate:))]
+            fn init_with(this: Allocated<Self>, width: u32, height: u32, refresh_rate: f64) -> Option<Retained<Self>> {
+                note(format!("mode {width} x {height} at {refresh_rate}"));
+                if STAND_IN_MODES.load(Ordering::SeqCst) {
+                    let this = this.set_ivars(());
+                    // SAFETY: NSObject's `init` takes nothing and gives the object back.
+                    unsafe { msg_send![super(this), init] }
+                } else {
+                    None
+                }
+            }
+        }
+    );
+
+    objc2::define_class!(
+        // SAFETY: NSObject asks nothing of its subclasses, and this one has no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "RemoteMacTestDisplaySettings"]
+        struct StandInSettings;
+
+        impl StandInSettings {
+            #[unsafe(method(setHiDPI:))]
+            fn set_hi_dpi(&self, hi_dpi: u32) {
+                note(format!("settings hiDPI {hi_dpi}"));
+            }
+
+            #[unsafe(method(setModes:))]
+            fn set_modes(&self, modes: &NSArray) {
+                let all_modes = modes.iter().all(|mode| mode.downcast_ref::<StandInMode>().is_some());
+                note(format!("settings modes {}{}", modes.len(), if all_modes { "" } else { " (not all of them modes)" }));
+            }
+        }
+    );
+
+    objc2::define_class!(
+        // SAFETY: NSObject asks nothing of its subclasses; `drop` only writes a line down.
+        #[unsafe(super(NSObject))]
+        #[name = "RemoteMacTestDisplay"]
+        struct StandInDisplay;
+
+        impl StandInDisplay {
+            #[unsafe(method_id(initWithDescriptor:))]
+            fn init_with(this: Allocated<Self>, descriptor: &AnyObject) -> Option<Retained<Self>> {
+                let fitting = descriptor.downcast_ref::<StandInDescriptor>().is_some();
+                note(format!("display initWithDescriptor{}", if fitting { "" } else { " (not a descriptor)" }));
+                let this = this.set_ivars(());
+                // SAFETY: NSObject's `init` takes nothing and gives the object back.
+                unsafe { msg_send![super(this), init] }
+            }
+
+            #[unsafe(method(displayID))]
+            fn display_id(&self) -> u32 {
+                STAND_IN_ID.load(Ordering::SeqCst)
+            }
+
+            #[unsafe(method(applySettings:))]
+            fn apply_settings(&self, settings: &AnyObject) -> bool {
+                let fitting = settings.downcast_ref::<StandInSettings>().is_some();
+                note(format!("display applySettings{}", if fitting { "" } else { " (not settings)" }));
+                STAND_IN_APPLIES.load(Ordering::SeqCst)
+            }
+        }
+    );
+
+    impl Drop for StandInDisplay {
+        fn drop(&mut self) {
+            note("display gone".to_string());
+        }
+    }
+
+    /// The descriptor and the settings a display is made with, the order they are put together in,
+    /// and what becomes of the display's object when making it fails or it is let go.
+    #[test]
+    fn a_display_is_made_and_reshaped_with_what_the_swift_gives_it() {
+        let classes = Classes {
+            descriptor: StandInDescriptor::class(),
+            settings: StandInSettings::class(),
+            display: StandInDisplay::class(),
+            mode: StandInMode::class(),
+        };
+        // SAFETY: not the main thread, but nothing here is the window server's: the stand-ins
+        // don't mind which thread they are on. (What is made is taken apart again below rather
+        // than dropped, which would wait for a main thread that isn't running anything.)
+        let main = unsafe { MainThreadMarker::new_unchecked() };
+        let let_go = |display: VirtualDisplay| drop(display.object.into_inner(main));
+        let descriptor = [
+            "descriptor name RemoteMac Display",
+            "descriptor maxPixelsWide 7680",
+            "descriptor maxPixelsHigh 4320",
+            "descriptor sizeInMillimeters 332.509 x 207.818",
+            "descriptor vendorID 0x524d",
+            "descriptor productID 1",
+            "descriptor serialNum 1",
+            "descriptor queue main",
+            "display initWithDescriptor",
+        ];
+        let sharp_and_fast = [
+            "mode 1440 x 900 at 120",
+            "mode 1440 x 900 at 60",
+            "settings hiDPI 1",
+            "settings modes 2",
+            "display applySettings",
+        ];
+        let all = |parts: &[&[&str]]| parts.concat().iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        sent();
+
+        // Made, with its ID read back from it.
+        STAND_IN_ID.store(4242, Ordering::SeqCst);
+        let mut display = VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).expect("a display");
+        assert_eq!(sent(), all(&[&descriptor, &sharp_and_fast]));
+        assert_eq!(display.display_id, 4242);
+        assert_eq!(display.shape, shape(1440, 900, true, 120));
+
+        // Reshaped: the same object is given new settings.
+        assert!(display.apply(shape(1280, 800, false, 60), main));
+        assert_eq!(sent(), ["mode 1280 x 800 at 60", "settings hiDPI 0", "settings modes 1", "display applySettings"]);
+        assert_eq!(display.shape, shape(1280, 800, false, 60));
+
+        // A shape it cannot hold is refused before anything is sent, and the shape it has stays.
+        assert!(!display.apply(shape(7682, 4320, false, 60), main));
+        assert!(!display.apply(shape(300, 200, false, 60), main));
+        assert_eq!(sent(), [""; 0]);
+        // So is one the system refuses, or whose modes cannot be made.
+        STAND_IN_APPLIES.store(false, Ordering::SeqCst);
+        assert!(!display.apply(shape(1440, 900, true, 120), main));
+        assert_eq!(sent(), all(&[&sharp_and_fast]));
+        STAND_IN_APPLIES.store(true, Ordering::SeqCst);
+        STAND_IN_MODES.store(false, Ordering::SeqCst);
+        assert!(!display.apply(shape(1440, 900, true, 120), main));
+        assert_eq!(sent(), ["mode 1440 x 900 at 120"]);
+        STAND_IN_MODES.store(true, Ordering::SeqCst);
+        assert_eq!(display.shape, shape(1280, 800, false, 60));
+
+        // Nothing else holds on to the object: letting go of it is the end of the display.
+        let_go(display);
+        assert_eq!(sent(), ["display gone"]);
+
+        // A display whose settings are refused is not kept, nor one that comes up without an ID.
+        STAND_IN_APPLIES.store(false, Ordering::SeqCst);
+        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).is_none());
+        assert_eq!(sent(), all(&[&descriptor, &sharp_and_fast, &["display gone"]]));
+        STAND_IN_APPLIES.store(true, Ordering::SeqCst);
+        STAND_IN_ID.store(0, Ordering::SeqCst);
+        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).is_none());
+        assert_eq!(sent(), all(&[&descriptor, &["display gone"]]));
+        // Nor one of a shape that cannot be held (the Swift, too, makes it first and then finds out).
+        STAND_IN_ID.store(4242, Ordering::SeqCst);
+        assert!(VirtualDisplay::of(classes, shape(300, 200, false, 60), main).is_none());
+        let mut small = descriptor;
+        small[3] = "descriptor sizeInMillimeters 69.273 x 46.182";
+        assert_eq!(sent(), all(&[&small, &["display gone"]]));
+    }
+
+    // What follows reads the system (its classes, its displays) and changes nothing.
+
+    fn expect_method(class: &AnyClass, selector: Sel, returns: &Encoding, takes: &[Encoding]) {
+        let name = format!("-[{} {}]", class.name().to_string_lossy(), selector.name().to_string_lossy());
+        let method = class.instance_method(selector).unwrap_or_else(|| panic!("{name} is missing"));
+        let returned = method.return_type();
+        let returned = returned.to_str().expect("an encoding in ASCII");
+        assert!(returns.equivalent_to_str(returned), "{name} returns {returned}, not {returns}");
+        // (The first two arguments are the receiver and the selector.)
+        assert_eq!(method.arguments_count(), takes.len() + 2, "{name}");
+        for (index, expected) in takes.iter().enumerate() {
+            let taken = method.argument_type(index + 2).expect("an argument");
+            let taken = taken.to_str().expect("an encoding in ASCII");
+            assert!(expected.equivalent_to_str(taken), "{name} takes {taken} at {index}, not {expected}");
+        }
+    }
+
+    /// Every message sent to the private classes, and every property set through key-value
+    /// coding, against what the classes on this system say they take.
+    #[test]
+    fn the_private_classes_take_what_they_are_sent() {
+        if !virtual_displays_available() {
+            eprintln!("this system has no CGVirtualDisplay: nothing to check");
+            return;
+        }
+        let classes = Classes::find().expect("the classes");
+        assert!(is_ns_object(classes.display) && is_ns_object(classes.descriptor) && is_ns_object(classes.settings));
+        let object = Encoding::Object;
+        let number = u32::ENCODING;
+
+        expect_method(classes.display, sel!(initWithDescriptor:), &object, std::slice::from_ref(&object));
+        expect_method(classes.display, sel!(applySettings:), &Bool::ENCODING, std::slice::from_ref(&object));
+        expect_method(classes.display, sel!(displayID), &number, &[]);
+        expect_method(
+            classes.mode,
+            sel!(initWithWidth:height:refreshRate:),
+            &object,
+            &[u32::ENCODING, u32::ENCODING, f64::ENCODING],
+        );
+
+        let nothing = Encoding::Void;
+        expect_method(classes.descriptor, sel!(setName:), &nothing, std::slice::from_ref(&object));
+        expect_method(classes.descriptor, sel!(setMaxPixelsWide:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.descriptor, sel!(setMaxPixelsHigh:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.descriptor, sel!(setSizeInMillimeters:), &nothing, &[CGSize::ENCODING]);
+        expect_method(classes.descriptor, sel!(setVendorID:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.descriptor, sel!(setProductID:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.descriptor, sel!(setSerialNum:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.descriptor, sel!(setQueue:), &nothing, std::slice::from_ref(&object));
+        expect_method(classes.settings, sel!(setHiDPI:), &nothing, std::slice::from_ref(&number));
+        expect_method(classes.settings, sel!(setModes:), &nothing, std::slice::from_ref(&object));
+    }
+
+    #[test]
+    fn a_class_is_an_nsobject_only_if_it_descends_from_it() {
+        assert!(is_ns_object(NSObject::class()));
+        assert!(is_ns_object(NSNumber::class()));
+        // NSProxy is a root class of its own.
+        let proxy = AnyClass::get(c"NSProxy").expect("NSProxy");
+        assert!(!is_ns_object(proxy));
+    }
+
+    #[test]
+    fn the_displays_of_this_mac_can_be_read() {
+        let online = online_displays();
+        eprintln!("online: {}", describe_all(&online));
+        eprintln!("has a monitor of its own: {}", host_has_own_monitor(&online));
+        eprintln!("graphics are headless: {}", graphics_are_headless());
+        eprintln!("can make displays: {}", virtual_displays_available());
+        assert_eq!(describe_all(&[]), "no display");
+        for &id in &online {
+            assert!(CGDisplayIsOnline(id));
+            let described = describe(id);
+            assert!(described.starts_with(&format!("{id}[")) && described.ends_with(" Hz]"), "{described}");
+            // None of them was made here.
+            assert_ne!(CGDisplayVendorNumber(id), VENDOR_ID, "{described}");
+            // The mode it is in is among the ones it offers, and is found the way the mode
+            // wanted for a display made here is.
+            let mode = current_mode(id).expect("a mode");
+            let on_offer = modes_on_offer(id).expect("its modes");
+            eprintln!("{id}: {} modes on offer", on_offer.len());
+            let like_it = Shape {
+                points_wide: mode.points_wide,
+                points_high: mode.points_high,
+                hi_dpi: mode.pixels_wide == mode.points_wide * 2,
+                refresh_rate: mode.refresh_rate.round() as usize,
+            };
+            if like_it.pixels_wide() == mode.pixels_wide {
+                assert!(mode.is(like_it));
+                assert!(on_offer.iter().any(|offered| Mode::of(offered).is(like_it)), "{described}");
+            }
+        }
+        if online.iter().any(|&id| CGDisplayIsBuiltin(id)) {
+            assert!(host_has_own_monitor(&online));
+        }
+        // Nothing has been made, so nothing is left out.
+        assert_eq!(HostDisplayManager::current_id(), 0);
+        assert_eq!(other_displays(&HostDisplayManager::shared().state()), online);
+    }
+}

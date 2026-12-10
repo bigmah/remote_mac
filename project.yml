@@ -50,7 +50,7 @@ targets:
     type: system-extension
     platform: macOS
     sources:
-      - path: CameraExtension
+      - path: native/CameraExtension
         excludes:
           - Info.plist
           - "*.entitlements"
@@ -59,15 +59,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(RM_BUNDLE_ID).CameraExtension
         PRODUCT_NAME: $(RM_BUNDLE_ID).CameraExtension
         PRODUCT_MODULE_NAME: CameraExtension
-        INFOPLIST_FILE: CameraExtension/Info.plist
-        CODE_SIGN_ENTITLEMENTS: CameraExtension/CameraExtension.entitlements
+        INFOPLIST_FILE: native/CameraExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: native/CameraExtension/CameraExtension.entitlements
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
 
   RemoteMacAudio:
     type: bundle
     platform: macOS
     sources:
-      - path: AudioDriver
+      - path: native/AudioDriver
         excludes:
           - Info.plist
     settings:
@@ -75,7 +75,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(RM_BUNDLE_ID).audiodriver
         PRODUCT_NAME: RemoteMacAudio
         WRAPPER_EXTENSION: driver
-        INFOPLIST_FILE: AudioDriver/Info.plist
+        INFOPLIST_FILE: native/AudioDriver/Info.plist
         GCC_OPTIMIZATION_LEVEL: "2"
         SKIP_INSTALL: YES
     dependencies:
@@ -88,3 +88,9 @@ schemes:
         RemoteMac: all
     run:
       config: Release
+  # The two pieces another app embeds to share its Mac (scripts/build-native.sh).
+  Native:
+    build:
+      targets:
+        CameraExtension: all
+        RemoteMacAudio: all

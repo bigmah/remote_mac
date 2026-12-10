@@ -4,7 +4,7 @@ import CoreAudio
 import Foundation
 import RemoteMacKit
 
-/// Core Audio helpers for the virtual microphone driver (see AudioDriver/RemoteMacAudio.c).
+/// Core Audio helpers for the virtual microphone driver (see native/AudioDriver/RemoteMacAudio.c).
 enum VirtualMic {
     static let microphoneUID = "RemoteMacMicrophone_UID"
     static let feedUID = "RemoteMacMicFeed_UID"

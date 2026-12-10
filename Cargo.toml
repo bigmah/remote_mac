@@ -1,0 +1,32 @@
+# The Rust side of RemoteMac: what tamale's desktop app (and anything else) builds on.
+#
+#   crates/remotemac-core     wire format, crypto, frame assembly, pacing, jitter buffer: no OS in it
+#   crates/remotemac-net      the control channel, the media transport and discovery, on tokio
+#   crates/remotemac-macos    capture, codec, input, virtual devices, presenting: macOS, through objc2
+#   crates/remotemac          what an app uses: Host, Viewer, sessions, events
+#
+# The Swift app (App/, Packages/RemoteMacKit) speaks the same protocol and stays the reference.
+[workspace]
+resolver = "3"
+members = ["crates/remotemac-core", "crates/remotemac-net", "crates/remotemac-macos", "crates/remotemac"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+repository = "https://github.com/bigmah/remote_mac"
+publish = false
+
+[workspace.dependencies]
+remotemac-core = { path = "crates/remotemac-core" }
+remotemac-net = { path = "crates/remotemac-net" }
+remotemac-macos = { path = "crates/remotemac-macos" }
+tokio = { version = "1", default-features = false }
+libc = "0.2"
+
+[profile.release]
+debug = "line-tables-only"
+
+# Tests exercise real-time paths (the pacer's simulations, the jitter buffer, sealing): too slow unoptimised.
+[profile.test]
+opt-level = 2

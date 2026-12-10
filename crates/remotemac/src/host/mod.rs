@@ -1,0 +1,485 @@
+//! Sharing this Mac: listens for viewers, authenticates them and runs at most one session at a
+//! time. (Port of `HostServer` in `App/Sources/Host/HostSession.swift`.)
+
+mod session;
+mod source;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use block2::RcBlock;
+use bytes::Bytes;
+use objc2::rc::Retained;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2_app_kit::NSApplicationWillTerminateNotification;
+use objc2_foundation::{NSNotification, NSNotificationCenter};
+use remotemac_core::{ControlMessage, Handshake, VideoRequest, info};
+use remotemac_macos::display::HostDisplayManager;
+use remotemac_macos::system::Activity;
+use remotemac_net::{Advertiser, ControlChannel, UdpLink};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use session::Session;
+
+/// Where the picture a host shares comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostSource {
+    /// This Mac's screen (or a display made to fit the viewer), and its sound.
+    Screen,
+    /// A moving picture made up for the purpose, for trying things out without sharing a
+    /// screen: `width` × `height` pixels, coloured by `hue` (0…1) to tell several apart.
+    TestPattern { width: usize, height: usize, hue: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub access_key: String,
+    /// What viewers see this Mac called.
+    pub host_name: String,
+    /// TCP for control and UDP for media, both on this port. 0: any that is free.
+    pub port: u16,
+    pub app_version: String,
+    /// Mute this Mac's speakers while a viewer is connected (it hears the sound instead).
+    pub mute_speakers: bool,
+    /// Announce this Mac on the local network (Bonjour) so viewers can find it by name.
+    pub advertise: bool,
+    /// Act on what the viewer types and clicks. Off: it can only watch.
+    pub inject_input: bool,
+    pub sync_clipboard: bool,
+    /// Offer the viewer this Mac's virtual camera and microphone, where they are installed.
+    pub uplink_devices: bool,
+    /// Stand-ins for that camera and microphone, in place of any that are installed.
+    pub stand_in_devices: Option<Arc<StandInDevices>>,
+    pub source: HostSource,
+}
+
+/// In place of this Mac's virtual camera and microphone, for trying things out without them:
+/// what an app here is said to have open, and a count of what the viewer sent for it. A host
+/// given one says it has both devices, and touches neither that may really be installed.
+#[derive(Debug, Default)]
+pub struct StandInDevices {
+    /// An app here has the camera, or the microphone, open.
+    pub camera_wanted: AtomicBool,
+    pub mic_wanted: AtomicBool,
+    /// The viewer's camera pictures that arrived and decoded, and its microphone's packets.
+    pub camera_frames: AtomicU64,
+    pub mic_packets: AtomicU64,
+}
+
+impl HostConfig {
+    /// Sharing this Mac's screen on the usual port, under this name and key.
+    pub fn new(access_key: impl Into<String>, host_name: impl Into<String>) -> Self {
+        Self {
+            access_key: access_key.into(),
+            host_name: host_name.into(),
+            port: remotemac_core::DEFAULT_PORT,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            mute_speakers: false,
+            advertise: true,
+            inject_input: true,
+            sync_clipboard: true,
+            uplink_devices: true,
+            stand_in_devices: None,
+            source: HostSource::Screen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostEvent {
+    Listening { port: u16 },
+    Stopped,
+    Failed(String),
+    /// A viewer (by the name it gave) has connected and holds the access key.
+    ClientConnected(String),
+    /// The viewer has gone, and why if there is a reason.
+    ClientDisconnected(Option<String>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostSessionStats {
+    /// Frames of the screen changing. Passes that only sharpen a still picture are not
+    /// counted: they say nothing about how smoothly anything moves.
+    pub fps: f64,
+    /// Frames the screen capture delivered, and those of them that never made it through the encoder.
+    pub captured_fps: f64,
+    pub lost_fps: f64,
+    pub bitrate_mbps: f64,
+    pub target_mbps: f64,
+    pub encode_ms: f64,
+    pub width: usize,
+    pub height: usize,
+    pub rtt_ms: f64,
+    /// How often the display being shown refreshes: the most frames per second there can be.
+    pub display_hz: usize,
+    /// The display was made for this viewer rather than being this Mac's own.
+    pub display_made_for_viewer: bool,
+    pub camera_active: bool,
+    pub mic_active: bool,
+    /// Microphone audio received from the viewer: packets so far and the loudest recent sample (0…1).
+    pub mic_packets: usize,
+    pub mic_peak: f32,
+}
+
+type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
+
+/// This Mac, shared. Events are delivered on a thread of the library's own.
+pub struct Host {
+    events: Events,
+    running: Arc<Mutex<Option<Running>>>,
+    quitting: Mutex<Option<QuitObserver>>,
+}
+
+/// Hears that the app is about to quit.
+struct QuitObserver(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+// SAFETY: the token is only ever handed back to the notification centre, which may be used
+// from any thread.
+unsafe impl Send for QuitObserver {}
+unsafe impl Sync for QuitObserver {}
+
+/// How long an app that is quitting waits for a session to put this Mac back as it was.
+const QUIT_SETTLE: Duration = Duration::from_millis(600);
+
+struct Running {
+    stop: watch::Sender<bool>,
+    server: Arc<Server>,
+    /// A Mac that is shared does not go to sleep on the viewer who may come. (Its display
+    /// may: a session wakes it.)
+    _awake: Activity,
+}
+
+impl Host {
+    pub fn new(on_event: impl Fn(HostEvent) + Send + Sync + 'static) -> Self {
+        Self { events: Arc::new(on_event), running: Arc::new(Mutex::new(None)), quitting: Mutex::new(None) }
+    }
+
+    /// An app that quits while its Mac is being viewed must not leave keys held down for the
+    /// viewer or the speakers muted: the session is ended, and waited for, before it goes.
+    fn stop_when_the_app_quits(&self) {
+        let mut quitting = self.quitting.lock().unwrap();
+        if quitting.is_some() {
+            return;
+        }
+        let running: Weak<Mutex<Option<Running>>> = Arc::downgrade(&self.running);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let Some(running) = running.upgrade() else { return };
+            let taken = running.lock().unwrap().take();
+            if let Some(taken) = taken {
+                taken.shut_down_and_settle(QUIT_SETTLE);
+            }
+        });
+        // SAFETY: a notification the app posts on its main thread; the block touches only what
+        // any thread may, and the token is kept until the host is dropped.
+        let token = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(NSApplicationWillTerminateNotification), None, None, &block)
+        };
+        *quitting = Some(QuitObserver(token));
+    }
+
+    /// Start sharing (stopping first, if already sharing). Returns at once: `Listening` or
+    /// `Failed` follows.
+    pub fn start(&self, config: HostConfig) {
+        self.stop_when_the_app_quits();
+        let mut running = self.running.lock().unwrap();
+        if let Some(previous) = running.take() {
+            previous.shut_down();
+        }
+        let (stop, stopped) = watch::channel(false);
+        let server = Arc::new(Server {
+            config: Arc::new(config),
+            events: self.events.clone(),
+            active: Mutex::new(None),
+            pending: Mutex::new(0),
+            flows: Mutex::new(HashMap::new()),
+            port: Mutex::new(0),
+        });
+        if server.config.source == HostSource::Screen {
+            HostDisplayManager::shared().set_sharing(true);
+        }
+        remotemac_net::runtime().spawn(server.clone().serve(stopped));
+        *running = Some(Running { stop, server, _awake: Activity::begin_sharing("RemoteMac is sharing this Mac") });
+    }
+
+    pub fn stop(&self) {
+        let running = self.running.lock().unwrap().take();
+        if let Some(running) = running {
+            running.shut_down();
+            (self.events)(HostEvent::Stopped);
+        }
+    }
+
+    /// Stop sharing and wait, for as long as `within`, until a session that was running has put
+    /// this Mac back as it was (keys let go, speakers back). For a program about to exit.
+    pub fn stop_and_settle(&self, within: Duration) {
+        let running = self.running.lock().unwrap().take();
+        if let Some(running) = running {
+            running.shut_down_and_settle(within);
+            (self.events)(HostEvent::Stopped);
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.lock().unwrap().is_some()
+    }
+
+    /// The port being listened on, once `Listening` has been said.
+    pub fn port(&self) -> Option<u16> {
+        let running = self.running.lock().unwrap();
+        let port = *running.as_ref()?.server.port.lock().unwrap();
+        (port != 0).then_some(port)
+    }
+
+    /// Send the viewer away (it may come back).
+    pub fn disconnect_client(&self) {
+        if let Some(running) = self.running.lock().unwrap().as_ref()
+            && let Some(session) = running.server.active.lock().unwrap().clone()
+        {
+            session.close(Some("Disconnected by the host".to_string()));
+        }
+    }
+
+    /// The name the connected viewer gave, if one is connected.
+    pub fn client(&self) -> Option<String> {
+        let running = self.running.lock().unwrap();
+        let active = running.as_ref()?.server.active.lock().unwrap();
+        active.as_ref().map(|session| session.client_name.clone())
+    }
+
+    /// How the session with the connected viewer is doing.
+    pub fn stats(&self) -> Option<HostSessionStats> {
+        let running = self.running.lock().unwrap();
+        let active = running.as_ref()?.server.active.lock().unwrap();
+        active.as_ref().map(|session| session.stats())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(QuitObserver(token)) = self.quitting.lock().unwrap().take() {
+            // SAFETY: the token this notification centre gave.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(token.as_ref()) };
+        }
+        let running = self.running.lock().unwrap().take();
+        if let Some(running) = running {
+            running.shut_down();
+        }
+    }
+}
+
+impl Running {
+    /// Stops listening and ends the session, which is returned if there was one: it puts this
+    /// Mac back as it was a moment later, on a thread of its own.
+    fn shut_down(self) -> Option<Arc<Session>> {
+        let _ = self.stop.send(true);
+        let session = self.server.active.lock().unwrap().take();
+        if let Some(session) = &session {
+            session.close(Some("Host stopped sharing".to_string()));
+        }
+        if self.server.config.source == HostSource::Screen {
+            HostDisplayManager::shared().set_sharing(false);
+        }
+        session
+    }
+
+    fn shut_down_and_settle(self, within: Duration) {
+        let Some(session) = self.shut_down() else { return };
+        let until = std::time::Instant::now() + within;
+        while !session.is_settled() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+struct Server {
+    config: Arc<HostConfig>,
+    events: Events,
+    active: Mutex<Option<Arc<Session>>>,
+    /// Connections that have not got as far as a session yet.
+    pending: Mutex<usize>,
+    /// Whose datagrams are whose: the media flows of sessions, by where they come from.
+    flows: Mutex<HashMap<SocketAddr, Arc<UdpLink>>>,
+    port: Mutex<u16>,
+}
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// A listener and a media socket on the same port, for IPv6 and IPv4 both where the system
+/// allows one socket for the two.
+fn bind(port: u16) -> io::Result<(TcpListener, UdpSocket, u16)> {
+    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to listen on");
+    for address in [SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))] {
+        // With no port asked for, the one TCP is given may be taken for UDP: try a few.
+        for _ in 0..if port == 0 { 8 } else { 1 } {
+            let domain = if address.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+            let attempt = (|| {
+                let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+                if address.is_ipv6() {
+                    let _ = socket.set_only_v6(false);
+                }
+                socket.set_reuse_address(true)?;
+                socket.set_nonblocking(true)?;
+                socket.bind(&address.into())?;
+                socket.listen(16)?;
+                let listener: std::net::TcpListener = socket.into();
+                let bound = listener.local_addr()?;
+                let udp = remotemac_net::udp::bind(SocketAddr::new(address.ip(), bound.port()))?;
+                let _guard = remotemac_net::runtime().enter();
+                Ok::<_, io::Error>((TcpListener::from_std(listener)?, udp, bound.port()))
+            })();
+            match attempt {
+                Ok(bound) => return Ok(bound),
+                Err(error) => last = error,
+            }
+        }
+    }
+    Err(last)
+}
+
+impl Server {
+    fn emit(&self, event: HostEvent) {
+        (self.events)(event);
+    }
+
+    async fn serve(self: Arc<Self>, mut stopped: watch::Receiver<bool>) {
+        let (listener, socket, port) = match bind(self.config.port) {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.emit(HostEvent::Failed(error.to_string()));
+                return;
+            }
+        };
+        let socket = Arc::new(socket);
+        *self.port.lock().unwrap() = port;
+        // Kept for as long as this is listening: dropping it takes the name off the network.
+        let _advertiser = if self.config.advertise {
+            match Advertiser::start(Some(&self.config.host_name), port) {
+                Ok(advertiser) => Some(advertiser),
+                Err(error) => {
+                    info!("could not announce this Mac on the network: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.emit(HostEvent::Listening { port });
+
+        let mut datagram = vec![0u8; 65536];
+        loop {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => self.accept(stream, port),
+                    Err(error) => {
+                        // Out of descriptors, say: nothing to do but wait and listen again.
+                        info!("could not accept a connection: {error}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                },
+                received = socket.recv_from(&mut datagram) => {
+                    let Ok((length, peer)) = received else { continue };
+                    self.media_arrived(&socket, peer, &datagram[..length]);
+                }
+            }
+        }
+    }
+
+    /// A datagram: for the session whose flow it belongs to, or the first of a new flow, which
+    /// the session waiting for one takes if the datagram proves it comes from its viewer.
+    /// Anything else is ignored.
+    fn media_arrived(&self, socket: &Arc<UdpSocket>, peer: SocketAddr, datagram: &[u8]) {
+        let known = self.flows.lock().unwrap().get(&peer).cloned();
+        if let Some(link) = known {
+            link.deliver(Bytes::copy_from_slice(datagram));
+            return;
+        }
+        let Some(session) = self.active.lock().unwrap().clone() else { return };
+        if let Some(link) = session.accept_media(socket, peer, datagram) {
+            self.flows.lock().unwrap().insert(peer, link);
+        }
+    }
+
+    fn accept(self: &Arc<Self>, stream: TcpStream, port: u16) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if *pending >= 8 {
+                return; // dropping the stream closes it
+            }
+            *pending += 1;
+        }
+        let server = self.clone();
+        remotemac_net::runtime().spawn(async move {
+            let started = Instant::now();
+            let greeted = tokio::time::timeout(Duration::from_secs(8), server.greet(stream)).await;
+            *server.pending.lock().unwrap() -= 1;
+            let Ok(Some((channel, keys, client_name, request))) = greeted else { return };
+            let (reader, writer) = channel.split();
+            let control = writer.into_sender();
+            let (commands, receiver) = mpsc::unbounded_channel();
+            let owner = Arc::downgrade(&server);
+            let session = Session::new(
+                NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+                client_name,
+                request,
+                server.config.clone(),
+                control.clone(),
+                keys,
+                Handshake::random_nonce(),
+                commands,
+                Box::new(move |session, reason| {
+                    if let Some(server) = owner.upgrade() {
+                        server.session_closed(session, reason);
+                    }
+                }),
+            );
+            {
+                // One controller at a time: the newest authenticated viewer wins.
+                let mut active = server.active.lock().unwrap();
+                if let Some(previous) = active.replace(session.clone()) {
+                    previous.close(Some("Another viewer connected".to_string()));
+                }
+            }
+            server.emit(HostEvent::ClientConnected(session.client_name.clone()));
+            control.send(&session.welcome(port));
+            session.run(reader, receiver, started).await;
+        });
+    }
+
+    /// The greeting and the hello. Getting as far as a hello that decrypts means the viewer
+    /// holds the access key.
+    async fn greet(&self, stream: TcpStream) -> Option<(ControlChannel, remotemac_core::SessionKeys, String, VideoRequest)> {
+        let mut channel = ControlChannel::new(stream);
+        let keys = channel.greet_as_host(&self.config.access_key).await.ok()?;
+        match channel.reader.read_message().await.ok()? {
+            ControlMessage::Hello(hello) => Some((channel, keys, hello.client_name, hello.video)),
+            _ => None,
+        }
+    }
+
+    fn session_closed(&self, session: &Session, reason: Option<String>) {
+        if let Some(peer) = session.media_peer() {
+            self.flows.lock().unwrap().remove(&peer);
+        }
+        let was_active = {
+            let mut active = self.active.lock().unwrap();
+            if active.as_ref().is_some_and(|current| current.id == session.id) {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+        // (A viewer pushed aside by a newer one is no longer the active one: nothing to say.)
+        if was_active {
+            self.emit(HostEvent::ClientDisconnected(reason));
+        }
+    }
+}

@@ -89,7 +89,9 @@ private struct MenuBarContent: View {
 /// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission),
 /// REMOTEMAC_JITTER=ms, REMOTEMAC_LOSS=percent, REMOTEMAC_STALL=ms (make the network between the two halves
 /// behave like Wi-Fi: packets held up by a random time up to so many milliseconds, lost, or all stopped for
-/// so long every 2.5 s).
+/// so long every 2.5 s),
+/// REMOTEMAC_SELFTEST_HOST=host[:port] with REMOTEMAC_SELFTEST_KEY=key (test the viewer half against a host
+/// that is already running — another build of this app, or the Rust `rmhost` — instead of starting one here).
 final class SelfTest {
     private let seconds: Double
     private let port: UInt16
@@ -115,11 +117,23 @@ final class SelfTest {
     func run() {
         setvbuf(stdout, nil, _IOLBF, 0) // line-buffered even when piped, so progress is visible live
         let env = ProcessInfo.processInfo.environment
-        let key = AccessKey.generate()
+        let external = env["REMOTEMAC_SELFTEST_HOST"].flatMap { $0.isEmpty ? nil : $0 }
+        let key = external == nil ? AccessKey.generate() : (env["REMOTEMAC_SELFTEST_KEY"] ?? "")
         print("selftest: screen recording=\(CGPreflightScreenCaptureAccess()) accessibility=\(CGPreflightPostEventAccess()) " +
               "virtual camera=\(VirtualCameraFeeder.isAvailable) virtual mic=\(VirtualMic.isAvailable)")
-        server.onEvent = { event in print("selftest host: \(event)") }
-        server.start(config: HostConfiguration(accessKey: key, hostName: "selftest", port: port, muteSpeakers: false, advertise: false))
+        var target = ViewerTarget.address(host: "127.0.0.1", port: port)
+        if let external {
+            let pieces = external.split(separator: ":")
+            if pieces.count == 2, let p = UInt16(pieces[1]) {
+                target = .address(host: String(pieces[0]), port: p)
+            } else {
+                target = .address(host: external, port: RemoteMacService.defaultPort)
+            }
+            print("selftest: the host is the one already running at \(external)")
+        } else {
+            server.onEvent = { event in print("selftest host: \(event)") }
+            server.start(config: HostConfiguration(accessKey: key, hostName: "selftest", port: port, muteSpeakers: false, advertise: false))
+        }
 
         var settings = ViewerSettings()
         settings.cameraMode = .off
@@ -147,7 +161,7 @@ final class SelfTest {
         }
         testMic = env["REMOTEMAC_TEST_MIC"] != nil
         if testMic { settings.micMode = .on }
-        let session = ViewerSession(target: .address(host: "127.0.0.1", port: port), accessKey: key, settings: settings)
+        let session = ViewerSession(target: target, accessKey: key, settings: settings)
         session.assumeHostDevices = testMic
         let jitter = env["REMOTEMAC_JITTER"].flatMap { Double($0) } ?? 0, loss = env["REMOTEMAC_LOSS"].flatMap { Double($0) } ?? 0
         let stall = env["REMOTEMAC_STALL"].flatMap { Double($0) } ?? 0

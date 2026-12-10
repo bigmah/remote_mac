@@ -6,3 +6,6 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 Config/Local.xcconfig
+
+# Rust
+/target/

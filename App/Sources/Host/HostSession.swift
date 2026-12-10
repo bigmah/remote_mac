@@ -57,6 +57,8 @@ final class HostSession {
     private var keys: SessionKeys?
     private var token = Data()
     private var request = VideoRequest(viewportWidth: 1920, viewportHeight: 1080)
+    /// The request the display being shown was chosen for (see `requestForDisplay`). Session queue.
+    private var displayRequest: VideoRequest?
 
     private var transport: MediaTransport?
     private let capturer = ScreenCapturer()
@@ -87,6 +89,11 @@ final class HostSession {
     private static let maxInFlight = 2
     /// Upper bound on re-encodes of one still picture (it normally settles after ~20).
     private static let maxStills = 40
+    /// A viewer asking for fewer frames a second than this is watching, not working: it gets exactly what
+    /// it asks for, and a display made to fit it while it was working is left alone.
+    private static let watchingBelowFPS: UInt8 = 15
+    /// The least a viewer can hold the stream to.
+    private static let leastBitrate = 250_000
 
     private let stateLock = UnfairLock()
     private var encoder: VideoEncoder? // guarded by stateLock for cross-queue use
@@ -268,7 +275,18 @@ final class HostSession {
                 fpsRetriesLeft = 4
             }
             request = r
-            setBitrateCeiling(viewer: Int(r.maxBitrateKbps) * 1000)
+            let ceiling = max(HostSession.leastBitrate, Int(r.maxBitrateKbps) * 1000)
+            let raised: Bool = stateLock.withLock {
+                guard ceiling > viewerMaxBitrate else { return false }
+                // The viewer has gone from watching to working (a tile opened up): the stream starts over,
+                // as a new one does, instead of climbing from where a small picture left it. Refined once
+                // the new picture's size is known.
+                viewerMaxBitrate = ceiling
+                streamMaxBitrate = ceiling
+                bitrate = HostSession.freshBitrate(maximum: ceiling)
+                return true
+            }
+            if !raised { setBitrateCeiling(viewer: ceiling) }
             reconfigureCapture()
         case let .receiverReport(r):
             handleReport(r)
@@ -305,7 +323,10 @@ final class HostSession {
             }
         }
         clientCursor = request.clientSideCursor && CursorMonitor.isSupported
-        let fps = min(Int(min(max(request.maxFPS, 15), 120)), fpsCap ?? 120)
+        // A viewer that asks for a few frames a second (a tile among many) gets a few; one that is not
+        // looking at all gets the picture kept up to date and no more.
+        let wanted = request.maxFPS < HostSession.watchingBelowFPS ? max(Int(request.maxFPS), 1) : min(Int(request.maxFPS), 120)
+        let fps = request.idle ? 1 : min(wanted, fpsCap ?? 120)
         stateLock.withLock { streamFPS = fps }
         return ScreenCapturer.Config(maxWidth: maxW, maxHeight: maxH, fps: fps, showCursor: !clientCursor,
                                      pixelFormat: request.prefer444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
@@ -331,13 +352,25 @@ final class HostSession {
         return max(8_000_000, Int(perSecond * rateFactor))
     }
 
+    /// A rate controller for a stream that may use up to `maximum`, starting where a new stream starts.
+    private static func freshBitrate(maximum: Int) -> BitrateController {
+        BitrateController(start: min(20_000_000, maximum), minimum: min(2_000_000, maximum), maximum: maximum)
+    }
+
+    /// The request to choose the display by. A viewer that goes from working to watching keeps the
+    /// display that was made to fit it: it is the desktop it will come back to.
+    private func requestForDisplay() -> VideoRequest {
+        if request.maxFPS >= HostSession.watchingBelowFPS || displayRequest == nil { displayRequest = request }
+        return displayRequest ?? request
+    }
+
     private func beginStreaming() {
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical],
                                                          reason: "RemoteMac session with \(clientName)")
         stateLock.withLock {
-            viewerMaxBitrate = max(2_000_000, Int(request.maxBitrateKbps) * 1000)
+            viewerMaxBitrate = max(HostSession.leastBitrate, Int(request.maxBitrateKbps) * 1000)
             streamMaxBitrate = viewerMaxBitrate // refined once the stream's size is known
-            bitrate = BitrateController(start: 20_000_000, minimum: 2_000_000, maximum: viewerMaxBitrate)
+            bitrate = HostSession.freshBitrate(maximum: viewerMaxBitrate)
         }
         injector.wakeDisplay() // a sleeping display captures as black
         if config.muteSpeakers { muter.mute() }
@@ -353,7 +386,7 @@ final class HostSession {
         }
 
         let config = captureConfig()
-        let request = self.request
+        let request = requestForDisplay()
         let session = id
         enqueueCaptureWork { [weak self] in
             guard let self else { return }
@@ -404,7 +437,7 @@ final class HostSession {
 
     private func reconfigureCapture() {
         let config = captureConfig()
-        let request = self.request
+        let request = requestForDisplay()
         let session = id
         enqueueCaptureWork { [weak self] in
             guard let self else { return }
@@ -666,7 +699,8 @@ final class HostSession {
         }
         // The screen has stopped changing: encode the same picture again, one at a time, until the encoder
         // has nothing left to add. This is what brings text from "motion" quality to pin sharp.
-        guard stillsLeft > 0, encoderIdle, now - lastMotion > 0.1 else { return }
+        // (Not for a viewer that is not looking: it will ask for a keyframe when it is.)
+        guard !request.idle, stillsLeft > 0, encoderIdle, now - lastMotion > 0.1 else { return }
         if settled >= 2 {
             stillsLeft = 0
             return
@@ -683,7 +717,8 @@ final class HostSession {
     }
 
     private func handleSystemAudio(_ sample: CMSampleBuffer) {
-        guard phase == .streaming else { return }
+        // (A viewer showing this Mac as one tile among many, or not looking, asks for no sound.)
+        guard phase == .streaming, request.systemAudio, !request.idle else { return }
         try? sample.withAudioBufferList { list, _ in
             guard let format = sample.formatDescription?.audioStreamBasicDescription else { return }
             let frames = sample.numSamples

@@ -17,6 +17,8 @@ final class WireTests: XCTestCase {
             .input(.flagsChanged(code: 55, modifiers: 0x100000)),
             .input(.magnify(delta: 0.03, phase: 4)),
             .videoRequest(video),
+            .videoRequest(VideoRequest(viewportWidth: 3024, viewportHeight: 1964, maxFPS: 8, maxBitrateKbps: 1000, maxLongEdge: 480, viewportScale: 2, display: .hostsOwn,
+                                       systemAudio: false, idle: true)),
             .streamInfo(StreamInfo(width: 2560, height: 1440, displayPointsWidth: 2560, displayPointsHeight: 1440, fps: 60, codec: .hevc, chroma444: true, cursorInVideo: false)),
             .streamInfo(StreamInfo(width: 3456, height: 2160, displayPointsWidth: 1728, displayPointsHeight: 1080, fps: 120, codec: .hevc, chroma444: false, cursorInVideo: false,
                                    displayRefresh: 120, displayMadeForViewer: true)),
@@ -39,16 +41,24 @@ final class WireTests: XCTestCase {
     /// the defaults for them; an older app reading a newer one's simply stops where its version ends.
     func testMessagesFromBeforeTheDisplayFieldsStillDecode() throws {
         let request = VideoRequest(viewportWidth: 3024, viewportHeight: 1964, maxFPS: 120, maxBitrateKbps: 60_000, prefer444: false, clientSideCursor: true,
-                                   maxLongEdge: 0, viewportScale: 2, display: .matched)
-        var asSentBefore = request
+                                   maxLongEdge: 0, viewportScale: 2, display: .matched, systemAudio: false, idle: true)
+        // What a viewer from before the sound and idle fields existed sends: taken to want sound, and
+        // to be looking.
+        var beforeTiles = request
+        beforeTiles.systemAudio = true
+        beforeTiles.idle = false
+        // And one from before the display fields.
+        var asSentBefore = beforeTiles
         asSentBefore.viewportScale = 0
         asSentBefore.display = .automatic
-        for message in [ControlMessage.videoRequest(request), .hello(Hello(clientName: "old", appVersion: "0.9", video: request))] {
-            let old = message.encoded().dropLast(2) // what a viewer from before the fields existed sends
-            switch try ControlMessage(decoding: Data(old)) {
-            case let .videoRequest(v): XCTAssertEqual(v, asSentBefore)
-            case let .hello(h): XCTAssertEqual(h.video, asSentBefore)
-            default: XCTFail("decoded as something else")
+        for (cut, expected) in [(2, beforeTiles), (4, asSentBefore)] {
+            for message in [ControlMessage.videoRequest(request), .hello(Hello(clientName: "old", appVersion: "0.9", video: request))] {
+                let old = message.encoded().dropLast(cut) // what a viewer from before the fields existed sends
+                switch try ControlMessage(decoding: Data(old)) {
+                case let .videoRequest(v): XCTAssertEqual(v, expected)
+                case let .hello(h): XCTAssertEqual(h.video, expected)
+                default: XCTFail("decoded as something else")
+                }
             }
         }
         // No scale, no display made to fit: an older viewer is shown the host's own display, as it always was.
@@ -64,7 +74,7 @@ final class WireTests: XCTestCase {
 
         // A display choice from a later version that this one doesn't know: show the host's own.
         var future = ControlMessage.videoRequest(request).encoded()
-        future[future.count - 1] = 200
+        future[future.count - 3] = 200
         guard case let .videoRequest(v) = try ControlMessage(decoding: future) else { return XCTFail("not a video request") }
         XCTAssertEqual(v.display, .hostsOwn)
     }

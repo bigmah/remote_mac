@@ -1,0 +1,15 @@
+[package]
+name = "remotemac-net"
+description = "RemoteMac's control channel (TCP), media transport (UDP) and Bonjour discovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+remotemac-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+socket2 = "0.6"
+bytes = "1"
+libc.workspace = true

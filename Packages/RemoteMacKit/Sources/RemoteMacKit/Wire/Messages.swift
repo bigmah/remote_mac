@@ -85,10 +85,16 @@ public struct VideoRequest: Equatable {
     /// is as sharp as its window. 0 = not said (a viewer from before this field existed).
     public var viewportScale: UInt8
     public var display: RemoteDisplayChoice
+    /// Send the host's sound as well. A tile in a grid of Macs is silent: only the one that fills the
+    /// panel is heard. (From a viewer that doesn't say: yes.)
+    public var systemAudio: Bool
+    /// Nobody is looking (the viewer's panel is hidden): about a frame a second is plenty, and no sound.
+    public var idle: Bool
 
     public init(viewportWidth: UInt16, viewportHeight: UInt16, maxFPS: UInt8 = 60, maxBitrateKbps: UInt32 = 40_000,
                 prefer444: Bool = false, clientSideCursor: Bool = true, maxLongEdge: UInt16 = 0,
-                viewportScale: UInt8 = 0, display: RemoteDisplayChoice = .automatic) {
+                viewportScale: UInt8 = 0, display: RemoteDisplayChoice = .automatic,
+                systemAudio: Bool = true, idle: Bool = false) {
         self.viewportWidth = viewportWidth
         self.viewportHeight = viewportHeight
         self.maxFPS = maxFPS
@@ -98,6 +104,8 @@ public struct VideoRequest: Equatable {
         self.maxLongEdge = maxLongEdge
         self.viewportScale = viewportScale
         self.display = display
+        self.systemAudio = systemAudio
+        self.idle = idle
     }
 
     // Fields are only ever added at the end. A reader stops where its own version ends, and takes the
@@ -106,6 +114,7 @@ public struct VideoRequest: Equatable {
         w.u16(viewportWidth); w.u16(viewportHeight); w.u8(maxFPS); w.u32(maxBitrateKbps)
         w.bool(prefer444); w.bool(clientSideCursor); w.u16(maxLongEdge)
         w.u8(viewportScale); w.u8(display.rawValue)
+        w.bool(systemAudio); w.bool(idle)
     }
     static func decode(from r: inout ByteReader) throws -> VideoRequest {
         var v = VideoRequest(viewportWidth: try r.u16(), viewportHeight: try r.u16(), maxFPS: try r.u8(), maxBitrateKbps: try r.u32(),
@@ -114,6 +123,10 @@ public struct VideoRequest: Equatable {
             v.viewportScale = try r.u8()
             // A choice this version doesn't know is one it can't honour: show the host's own display.
             v.display = RemoteDisplayChoice(rawValue: try r.u8()) ?? .hostsOwn
+        }
+        if r.remaining >= 2 {
+            v.systemAudio = try r.bool()
+            v.idle = try r.bool()
         }
         return v
     }

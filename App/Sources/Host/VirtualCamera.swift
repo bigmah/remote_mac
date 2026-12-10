@@ -7,7 +7,7 @@ import SystemExtensions
 import VideoToolbox
 
 enum VirtualCameraConstants {
-    // Shared with CameraExtension/CameraProvider.swift. Keep in sync.
+    // Shared with native/CameraExtension/CameraProvider.swift. Keep in sync.
     static let deviceUID = "6B2F3C7E-52C4-4C0B-9D7A-52454D4F5443"
     static let width = 1920
     static let height = 1080

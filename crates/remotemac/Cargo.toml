@@ -1,0 +1,38 @@
+[package]
+name = "remotemac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "See and control other Macs: a host that shares this Mac, and a viewer that shows many."
+
+[dependencies]
+remotemac-core.workspace = true
+remotemac-net.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+bytes = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+remotemac-macos.workspace = true
+socket2 = "0.6"
+libc.workspace = true
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+# rmbench draws its own frames and converts them as the capture would have.
+objc2-core-text = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
+
+[[bin]]
+name = "rmhost"
+path = "src/bin/rmhost.rs"
+
+[[bin]]
+name = "rmbench"
+path = "src/bin/rmbench.rs"

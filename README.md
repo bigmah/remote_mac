@@ -211,13 +211,43 @@ window half way), `REMOTEMAC_JITTER=5` (hold each arriving packet up by a random
 milliseconds), `REMOTEMAC_LOSS=1` (lose that percentage of them), `REMOTEMAC_STALL=60` (let nothing
 through for so many milliseconds every 2.5 s) — one Mac's network to itself is perfect, and a perfect
 network hides exactly the problems worth testing for. In the self-test a display made to fit sits beside this Mac's screens, which are left
-alone, rather than taking the desktop over as it does on a host.
+alone, rather than taking the desktop over as it does on a host. `REMOTEMAC_SELFTEST_HOST=host[:port]`
+with `REMOTEMAC_SELFTEST_KEY` has the self-test's viewer watch a host that is already running, such
+as `rmhost` below, instead of starting its own: the same measurements, of another host.
 
 `swift run -c release rmbench --width 2560 --height 1440 --fps 60 --seconds 10 --loss 0.02 --udp` (in
 `Packages/RemoteMacKit`) benchmarks the pipeline headlessly with synthetic content and packet loss, and
 reports encode, network and decode time separately. Run it for ten seconds or more: it also compares
 encode time early and late in the run, which is how an encoder that slows down mid-session shows up.
 `--no-decode` leaves the decoder out, as on a host whose viewer is another Mac.
+
+## In Rust, for another app to use
+
+The same host and viewer are in `crates/`, written in Rust on `objc2`, for an app that wants them
+inside it instead of beside it: [tamale](https://github.com/bigmah/tamale)'s desktop app is the one
+they were written for. They speak this app's protocol, so either side of a session can be either.
+
+    cargo test --workspace                     # the package's tests ported, and the macOS pieces' own
+    cargo run --release --bin rmhost -- --key XXXXX-XXXXX-XXXXX-XXXXX          share this Mac
+    cargo run --release --bin rmhost -- --test-pattern 1280x800 --no-input …   or a moving pattern, for tests
+    cargo run --release --example rmgrid -- mini.local=KEY studio.local=KEY    several Macs in one window
+    cargo run --release --bin rmbench -- --fps 60 --seconds 10 --loss 0.02 --udp   the benchmark below, in Rust
+
+`rmhost --help` and the top of `crates/remotemac/examples/rmgrid.rs` list the rest. To see a viewer's
+camera and microphone follow what an app on the host opens, with no camera, microphone, extension or
+driver in it: `rmhost --stand-in-devices` says it has both and is told `camera on`, `mic off` and so
+on, on its input, as an app opening them would tell it, and `rmgrid --stand-in-devices` sends a drawn
+picture and a tone for its own. An app takes the
+`remotemac` crate: `Host` shares the Mac it runs on, and `Viewer` draws any number of Macs over a
+window it is given, each where the app says (`place`), as a small slow tile or opened up with the
+keyboard and the pointer, sending this Mac's camera and microphone when the other wants them. A tile
+asks its host for a few frames a second with no sound (`VideoRequest`'s `fps`, `systemAudio` and
+`idle`), which this app's host honours too.
+
+The camera extension and the microphone driver stay as they are, in Swift and C, since macOS loads
+them itself. `RM_BUNDLE_ID=com.example.app scripts/build-native.sh [local|team] [output folder]` builds
+the two for an app with that bundle identifier to embed; the top of the script says where they go
+and how the app is to be signed.
 
 ## Command line
 
@@ -231,10 +261,14 @@ The host listens on TCP and UDP port 47823 and advertises `_remotemac._tcp` over
     App/Sources/Host         capture, encode loop, input injection, virtual camera and microphone feeders
     App/Sources/Viewer       session, display view and input capture, camera / microphone / playback
     App/Sources/UI           windows, menu bar item, self-test
-    CameraExtension/         the RemoteMac Camera (CoreMediaIO system extension)
-    AudioDriver/             the RemoteMac Microphone (CoreAudio server plug-in, C)
+    native/CameraExtension/  the RemoteMac Camera (CoreMediaIO system extension)
+    native/AudioDriver/      the RemoteMac Microphone (CoreAudio server plug-in, C)
     Packages/RemoteMacKit    wire format, crypto, transport, codec wrappers, jitter buffers + tests
     scripts/                 build, self-test, driver test, icon
+    crates/remotemac-core    the same wire format, crypto, transport and pacing in Rust (any platform)
+    crates/remotemac-net     its sockets: control connection, UDP, discovery
+    crates/remotemac-macos   capture, codec, input, displays, audio, camera, drawing and views (objc2)
+    crates/remotemac         what an app uses: Host, Viewer, their settings and events; rmhost, rmbench, rmgrid
 
 ## Limits
 
