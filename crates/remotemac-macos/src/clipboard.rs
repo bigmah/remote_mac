@@ -28,6 +28,8 @@ struct State {
     change_count: isize,
     last_applied: Option<String>,
     last_sent: Option<String>,
+    /// A pasteboard of this name in place of the Mac's clipboard.
+    name: Option<String>,
 }
 
 // SAFETY: the timer is only made, scheduled and invalidated on the main thread, where `start`
@@ -36,9 +38,30 @@ struct State {
 unsafe impl Send for State {}
 
 impl ClipboardSync {
+    /// Keeping this Mac's clipboard and the other's the same.
     pub fn new() -> Self {
-        let change_count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
-        Self { state: Arc::new(Mutex::new(State { timer: None, change_count, last_applied: None, last_sent: None })) }
+        Self::on(None)
+    }
+
+    /// The same for a pasteboard of this name, in place of the clipboard: for trying it out
+    /// without touching what the person at this Mac has copied. (Whoever names one sees to
+    /// its end: `-[NSPasteboard releaseGlobally]`.)
+    pub fn on(name: Option<&str>) -> Self {
+        let change_count = autoreleasepool(|_| board(name).changeCount());
+        Self { state: Arc::new(Mutex::new(State { timer: None, change_count, last_applied: None, last_sent: None, name: name.map(String::from) })) }
+    }
+
+    /// From here on, the pasteboard of this name (or, with none, the clipboard). What was on
+    /// the one before is forgotten; what is on this one already is not taken for a new copy.
+    pub fn keep(&self, name: Option<&str>) {
+        let change_count = autoreleasepool(|_| board(name).changeCount());
+        let mut state = lock(&self.state);
+        if state.name.as_deref() != name {
+            state.name = name.map(String::from);
+            state.change_count = change_count;
+            state.last_applied = None;
+            state.last_sent = None;
+        }
     }
 
     /// Start watching the clipboard. `on_local_copy` is called (on the main thread) with text
@@ -48,7 +71,8 @@ impl ClipboardSync {
         let state = Arc::clone(&self.state);
         on_main(move || {
             stop_timer(&state);
-            lock(&state).change_count = NSPasteboard::generalPasteboard().changeCount();
+            let name = lock(&state).name.clone();
+            lock(&state).change_count = board(name.as_deref()).changeCount();
             // The timer does not keep the state alive: once the `ClipboardSync` is gone it has
             // nothing to do.
             let weak = Arc::downgrade(&state);
@@ -56,7 +80,8 @@ impl ClipboardSync {
                 let Some(state) = weak.upgrade() else { return };
                 // The run loop called: a panic must not unwind into it.
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    if let Some(text) = copied_text(&NSPasteboard::generalPasteboard(), &state) {
+                    let name = lock(&state).name.clone();
+                    if let Some(text) = copied_text(&board(name.as_deref()), &state) {
                         on_local_copy(text);
                     }
                 }));
@@ -83,7 +108,10 @@ impl ClipboardSync {
     pub fn apply(&self, text: &str) {
         let state = Arc::clone(&self.state);
         let text = text.to_owned();
-        on_main(move || put(&NSPasteboard::generalPasteboard(), &state, text));
+        on_main(move || {
+            let name = lock(&state).name.clone();
+            put(&board(name.as_deref()), &state, text);
+        });
     }
 }
 
@@ -109,6 +137,14 @@ fn stop_timer(state: &Mutex<State>) {
     let timer = lock(state).timer.take();
     if let Some(timer) = timer {
         timer.invalidate();
+    }
+}
+
+/// The Mac's clipboard, or the pasteboard of this name.
+fn board(name: Option<&str>) -> Retained<NSPasteboard> {
+    match name {
+        Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)),
+        None => NSPasteboard::generalPasteboard(),
     }
 }
 
@@ -189,6 +225,7 @@ mod tests {
                 change_count: pasteboard.changeCount(),
                 last_applied: None,
                 last_sent: None,
+                name: None,
             });
             Self { pasteboard, state }
         }
@@ -218,6 +255,44 @@ mod tests {
             // SAFETY: `-[NSPasteboard releaseGlobally]` takes nothing and returns nothing; it
             // frees what the pasteboard server keeps for a pasteboard made with a unique name.
             let _: () = unsafe { objc2::msg_send![&*self.pasteboard, releaseGlobally] };
+        }
+    }
+
+    #[test]
+    fn a_named_pasteboard_stands_in_for_the_clipboard() {
+        let name = format!("rm-test-clipboard-{}", std::process::id());
+        let named = board(Some(&name));
+        named.clearContents();
+        // SAFETY: a constant of AppKit's.
+        assert!(named.setString_forType(&NSString::from_str("there before"), unsafe { NSPasteboardTypeString }));
+        let general = NSPasteboard::generalPasteboard().changeCount();
+
+        let sync = ClipboardSync::on(Some(&name));
+        // What was there when it began is not a copy to send.
+        assert_eq!(copied_text(&board(Some(&name)), &sync.state), None);
+        named.clearContents();
+        // SAFETY: as above.
+        assert!(named.setString_forType(&NSString::from_str("copied here"), unsafe { NSPasteboardTypeString }));
+        assert_eq!(copied_text(&board(Some(&name)), &sync.state).as_deref(), Some("copied here"));
+        // What the other Mac copied goes on it, and is not sent back.
+        put(&board(Some(&name)), &sync.state, "copied there".to_owned());
+        assert_eq!(text_on(&named).as_deref(), Some("copied there"));
+        assert_eq!(copied_text(&board(Some(&name)), &sync.state), None);
+
+        // Told to keep the same one, nothing is forgotten; told another, everything is.
+        sync.keep(Some(&name));
+        assert_eq!(lock(&sync.state).last_applied.as_deref(), Some("copied there"));
+        let other = format!("{name}-other");
+        sync.keep(Some(&other));
+        assert_eq!(lock(&sync.state).name.as_deref(), Some(other.as_str()));
+        assert_eq!(lock(&sync.state).last_applied, None);
+
+        // None of it touched the Mac's own clipboard. (Someone copying at this very moment
+        // would: the count is all that is looked at.)
+        assert_eq!(NSPasteboard::generalPasteboard().changeCount(), general);
+        for pasteboard in [named, board(Some(&other))] {
+            // SAFETY: `-[NSPasteboard releaseGlobally]` takes nothing and returns nothing.
+            let _: () = unsafe { objc2::msg_send![&*pasteboard, releaseGlobally] };
         }
     }
 

@@ -2,14 +2,16 @@
 //!
 //! ```text
 //! rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute]
-//!        [--no-input] [--no-clipboard] [--no-devices | --stand-in-devices] [--stats]
+//!        [--no-input] [--no-clipboard | --clipboard-name NAME]
+//!        [--no-devices | --stand-in-devices] [--stats]
 //!        [--test-pattern [WIDTHxHEIGHT]] [--hue 0…1]
 //! ```
 //!
 //! With no key given, the one the RemoteMac app uses on this Mac (made the first time it is
 //! needed). `--test-pattern` shares a moving picture instead of the screen, for trying things
 //! out: with `--no-input` nothing a viewer does reaches this Mac, and with `--no-devices` its
-//! virtual camera and microphone are left alone.
+//! virtual camera and microphone are left alone. `--clipboard-name` has a pasteboard of that
+//! name stand in for this Mac's clipboard, which is then left as it is.
 //!
 //! `--stand-in-devices` leaves them alone too, and has the viewer told there are both: what
 //! an app here would do by opening one is typed (or piped) in instead, a line each: `camera
@@ -44,7 +46,7 @@ mod macos {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute] [--no-input] [--no-clipboard] [--no-devices | --stand-in-devices] [--stats] [--test-pattern [WIDTHxHEIGHT]] [--hue 0..1]"
+            "usage: rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute] [--no-input] [--no-clipboard | --clipboard-name NAME] [--no-devices | --stand-in-devices] [--stats] [--test-pattern [WIDTHxHEIGHT]] [--hue 0..1]"
         );
         std::process::exit(2);
     }
@@ -55,6 +57,7 @@ mod macos {
         let (mut advertise, mut mute, mut input, mut clipboard, mut stats) = (true, false, true, true, false);
         let (mut devices, mut stand_ins) = (true, false);
         let (mut pattern, mut hue) = (None::<(usize, usize)>, 0.58f32);
+        let mut clipboard_name = None::<String>;
         while let Some(arg) = args.next() {
             let mut value = |what: &str| args.next().unwrap_or_else(|| {
                 eprintln!("{what} needs a value");
@@ -69,6 +72,7 @@ mod macos {
                 "--mute" => mute = true,
                 "--no-input" => input = false,
                 "--no-clipboard" => clipboard = false,
+                "--clipboard-name" => clipboard_name = Some(value("--clipboard-name")),
                 "--no-devices" => devices = false,
                 "--stand-in-devices" => stand_ins = true,
                 "--stats" => stats = true,
@@ -99,6 +103,7 @@ mod macos {
         config.mute_speakers = mute;
         config.inject_input = input;
         config.sync_clipboard = clipboard;
+        config.clipboard_name = clipboard_name;
         config.uplink_devices = devices && !stand_ins;
         config.stand_in_devices = stand_ins.then(Arc::default);
         if let Some((width, height)) = pattern {

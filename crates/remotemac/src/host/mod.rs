@@ -53,6 +53,9 @@ pub struct HostConfig {
     /// Act on what the viewer types and clicks. Off: it can only watch.
     pub inject_input: bool,
     pub sync_clipboard: bool,
+    /// A pasteboard of this name in place of this Mac's clipboard: for trying the two ends'
+    /// clipboards out without touching what the person at this Mac has copied.
+    pub clipboard_name: Option<String>,
     /// Offer the viewer this Mac's virtual camera and microphone, where they are installed.
     pub uplink_devices: bool,
     /// Stand-ins for that camera and microphone, in place of any that are installed.
@@ -85,6 +88,7 @@ impl HostConfig {
             advertise: true,
             inject_input: true,
             sync_clipboard: true,
+            clipboard_name: None,
             uplink_devices: true,
             stand_in_devices: None,
             source: HostSource::Screen,

@@ -252,6 +252,7 @@ impl Session {
                 HostSource::TestPattern { width, height, hue } => Box::new(TestPattern::new(width, height, hue, handlers)),
             };
             let ceiling = viewer_ceiling(&request);
+            let clipboard = ClipboardSync::on(config.clipboard_name.as_deref());
             Session {
                 id,
                 client_name,
@@ -309,7 +310,7 @@ impl Session {
                 injector: InputInjector::new(),
                 cursor_monitor: CursorMonitor::new(),
                 muter: SpeakerMuter::new(),
-                clipboard: ClipboardSync::new(),
+                clipboard,
                 audio_packetizer: Mutex::new(PcmPacketizer::new(2)),
                 mic_output: AudioDeviceOutput::new(mic_jitter.clone()),
                 mic_jitter,

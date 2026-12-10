@@ -189,6 +189,9 @@ pub struct ViewerSettings {
     /// Watch without controlling: nothing typed or clicked here is sent.
     pub view_only: bool,
     pub sync_clipboard: bool,
+    /// A pasteboard of this name in place of this Mac's clipboard: for trying the two ends'
+    /// clipboards out without touching what the person at this Mac has copied.
+    pub clipboard_name: Option<String>,
     pub camera_device_id: Option<String>,
     pub system_keys: SystemKeyMode,
     /// A tile's frames a second, long edge in pixels, and most kilobits a second.
@@ -216,6 +219,7 @@ impl Default for ViewerSettings {
             display: RemoteDisplayChoice::Automatic,
             view_only: false,
             sync_clipboard: true,
+            clipboard_name: None,
             camera_device_id: None,
             system_keys: SystemKeyMode::FullScreenOnly,
             tile_fps: 8,
@@ -421,6 +425,9 @@ impl Viewer {
         }
         for session in inner.all_sessions() {
             session.settings_changed(&old, &settings);
+        }
+        if old.clipboard_name != settings.clipboard_name {
+            inner.clipboard.keep(settings.clipboard_name.as_deref());
         }
         if !settings.play_audio {
             inner.audio.playback().reset();

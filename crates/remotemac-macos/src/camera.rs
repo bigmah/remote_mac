@@ -270,7 +270,12 @@ impl VirtualCameraFeeder {
         // Whoever has this started says an app wants the camera, or will have it regardless:
         // that's looked into after a while, not at once.
         state.looked = Some(Instant::now());
-        Self::open(&mut state)
+        let opened = Self::open(&mut state);
+        if opened {
+            // Said here, not in `open`: that is also how a look for who else has the camera ends.
+            remotemac_core::info!("virtual camera sink started");
+        }
+        opened
     }
 
     fn open(state: &mut FeederState) -> bool {
@@ -300,7 +305,6 @@ impl VirtualCameraFeeder {
         state.device_id = device;
         state.sink_stream_id = sink;
         state.started = true;
-        remotemac_core::info!("virtual camera sink started");
         true
     }
 
