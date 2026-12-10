@@ -500,6 +500,7 @@ impl Session {
     fn handle(self: &Arc<Self>, queue: &mut Queue, message: ControlMessage) {
         match message {
             ControlMessage::Input(event) => {
+                self.shared.lock().unwrap().stats.input.count(&event);
                 if self.config.inject_input {
                     self.injector.handle(&event);
                 }

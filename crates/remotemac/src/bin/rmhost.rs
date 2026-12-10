@@ -194,6 +194,7 @@ mod macos {
                 eprintln!("Accessibility is not allowed for this program yet: a viewer will see the screen but not control it.");
             }
         }
+        let acts_on_input = config.inject_input;
         host.start(config);
 
         if stats {
@@ -204,7 +205,7 @@ mod macos {
                     std::thread::sleep(Duration::from_secs(1));
                     if let Some(s) = host.stats() {
                         println!(
-                            "{}x{}  {:.0} fps (captured {:.0}, lost {:.0})  {:.1} Mbps of {:.1}  encode {:.1} ms  rtt {:.1} ms  display {} Hz{}{}{}",
+                            "{}x{}  {:.0} fps (captured {:.0}, lost {:.0})  {:.1} Mbps of {:.1}  encode {:.1} ms  rtt {:.1} ms  display {} Hz{}{}{}{}",
                             s.width,
                             s.height,
                             s.fps,
@@ -222,6 +223,18 @@ mod macos {
                                 _ => String::new(),
                             },
                             if s.mic_active { format!("  mic {} packets, peak {:.2}", s.mic_packets, s.mic_peak) } else { String::new() },
+                            if s.input.total() > 0 {
+                                format!(
+                                    "  input {} moves, {} buttons, {} scrolls, {} keys{}",
+                                    s.input.moves,
+                                    s.input.buttons,
+                                    s.input.scrolls,
+                                    s.input.keys,
+                                    if acts_on_input { "" } else { " (none acted on)" },
+                                )
+                            } else {
+                                String::new()
+                            },
                         );
                     }
                 }

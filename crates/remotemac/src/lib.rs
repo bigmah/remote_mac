@@ -21,7 +21,7 @@ pub mod host;
 pub mod viewer;
 
 #[cfg(target_os = "macos")]
-pub use host::{Host, HostConfig, HostEvent, HostSessionStats, HostSource, StandInDevices};
+pub use host::{Host, HostConfig, HostEvent, HostSessionStats, HostSource, InputCounts, StandInDevices};
 #[cfg(target_os = "macos")]
 pub use remotemac_macos::Rect;
 #[cfg(target_os = "macos")]

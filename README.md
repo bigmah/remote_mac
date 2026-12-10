@@ -238,7 +238,9 @@ camera and microphone follow what an app on the host opens, with no camera, micr
 driver in it: `rmhost --stand-in-devices` says it has both and is told `camera on`, `mic off` and so
 on, on its input, as an app opening them would tell it, and `rmgrid --stand-in-devices` sends a drawn
 picture and a tone for its own. Likewise `--clipboard-name NAME`, on either, has a pasteboard of that
-name stand in for the Mac's clipboard, which is left as it is. With the real ones installed, `cargo run -p remotemac-macos --example
+name stand in for the Mac's clipboard, which is left as it is. `rmhost --stats` counts what a viewer
+sends to be typed and clicked, by kind, whether or not it acts on it (`--no-input`), and `rmgrid
+--no-sound` keeps a Mac that's opened up from being heard, for one that shows this very Mac. With the real ones installed, `cargo run -p remotemac-macos --example
 devices_probe` says when an app opens or closes them, which is what a host goes by. An app takes the
 `remotemac` crate: `Host` shares the Mac it runs on, and `Viewer` draws any number of Macs over a
 window it is given, each where the app says (`place`), as a small slow tile or opened up with the

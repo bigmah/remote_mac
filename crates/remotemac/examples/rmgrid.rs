@@ -13,6 +13,8 @@
 //! - `--no-clipboard`        keep this Mac's clipboard and theirs apart
 //! - `--clipboard-name NAME` a pasteboard of that name in place of this Mac's clipboard, which
 //!   is then left as it is
+//! - `--no-sound`            the Mac that's opened up isn't heard here (for one showing this
+//!   very Mac, whose sound would come round again)
 //! - `--stand-in-devices`    a drawn picture and a tone in place of this Mac's camera and
 //!   microphone, which are then never switched on or asked for
 //! - `--camera MODE`, `--mic MODE`   `auto` (while an app on that Mac uses it: the default),
@@ -312,6 +314,7 @@ mod macos {
         activate: bool,
         view_only: bool,
         clipboard: bool,
+        sound: bool,
         stand_ins: bool,
         camera: Uplink,
         mic: Uplink,
@@ -322,13 +325,13 @@ mod macos {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT]=KEY …"
+            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--no-sound] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT]=KEY …"
         );
         std::process::exit(2);
     }
 
     fn options() -> Options {
-        let mut options = Options { targets: Vec::new(), size: (1200.0, 760.0), activate: true, view_only: false, clipboard: true, stand_ins: false, camera: Uplink::Auto, mic: Uplink::Auto, camera_device: None, clipboard_name: None, script: Script::default() };
+        let mut options = Options { targets: Vec::new(), size: (1200.0, 760.0), activate: true, view_only: false, clipboard: true, sound: true, stand_ins: false, camera: Uplink::Auto, mic: Uplink::Auto, camera_device: None, clipboard_name: None, script: Script::default() };
         let mut args = std::env::args().skip(1);
         let at = |text: &str| -> Option<(usize, f64)> {
             let (index, seconds) = text.split_once('@')?;
@@ -353,6 +356,7 @@ mod macos {
                     "--no-activate" => options.activate = false,
                     "--view-only" => options.view_only = true,
                     "--no-clipboard" => options.clipboard = false,
+                    "--no-sound" => options.sound = false,
                     "--clipboard-name" => options.clipboard_name = Some(value()),
                     "--stand-in-devices" => options.stand_ins = true,
                     "--camera" => options.camera = mode(value()),
@@ -411,6 +415,7 @@ mod macos {
         let mut settings = viewer.settings();
         settings.view_only = options.view_only;
         settings.sync_clipboard = options.clipboard;
+        settings.play_audio = options.sound;
         settings.clipboard_name = options.clipboard_name.clone();
         settings.stand_in_devices = options.stand_ins;
         if let Some(wanted) = &options.camera_device {

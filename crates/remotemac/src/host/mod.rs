@@ -18,7 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::NSApplicationWillTerminateNotification;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
-use remotemac_core::{ControlMessage, Handshake, VideoRequest, info};
+use remotemac_core::{ControlMessage, Handshake, InputEvent, VideoRequest, info};
 use remotemac_macos::display::HostDisplayManager;
 use remotemac_macos::system::Activity;
 use remotemac_net::{Advertiser, ControlChannel, UdpLink};
@@ -107,6 +107,35 @@ pub enum HostEvent {
     ClientDisconnected(Option<String>),
 }
 
+/// What a viewer has sent to be typed, clicked and scrolled here, counted by kind and by
+/// nothing else: not which key, nor where.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputCounts {
+    /// The pointer moving, with or without a button down.
+    pub moves: usize,
+    /// Buttons going down and coming up.
+    pub buttons: usize,
+    /// Scrolling and pinching.
+    pub scrolls: usize,
+    /// Keys going down and coming up, the modifier keys among them.
+    pub keys: usize,
+}
+
+impl InputCounts {
+    pub(crate) fn count(&mut self, event: &InputEvent) {
+        match event {
+            InputEvent::MouseMove { .. } => self.moves += 1,
+            InputEvent::MouseButton { .. } => self.buttons += 1,
+            InputEvent::Scroll { .. } | InputEvent::Magnify { .. } => self.scrolls += 1,
+            InputEvent::Key { .. } | InputEvent::FlagsChanged { .. } => self.keys += 1,
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.moves + self.buttons + self.scrolls + self.keys
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostSessionStats {
     /// Frames of the screen changing. Passes that only sharpen a still picture are not
@@ -130,6 +159,9 @@ pub struct HostSessionStats {
     /// Microphone audio received from the viewer: packets so far and the loudest recent sample (0…1).
     pub mic_packets: usize,
     pub mic_peak: f32,
+    /// Keyboard and pointer events received from the viewer so far, whether or not this Mac
+    /// acts on them.
+    pub input: InputCounts,
 }
 
 type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
@@ -485,5 +517,30 @@ impl Server {
         if was_active {
             self.emit(HostEvent::ClientDisconnected(reason));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_viewer_sends_is_counted_by_kind() {
+        let mut counts = InputCounts::default();
+        for event in [
+            InputEvent::MouseMove { x: 0.5, y: 0.5, dx: 1.0, dy: 0.0 },
+            InputEvent::MouseMove { x: 0.6, y: 0.5, dx: 1.0, dy: 0.0 },
+            InputEvent::MouseButton { button: 0, down: true, x: 0.6, y: 0.5, click_count: 1, modifiers: 0 },
+            InputEvent::MouseButton { button: 0, down: false, x: 0.6, y: 0.5, click_count: 1, modifiers: 0 },
+            InputEvent::Scroll { dx: 0.0, dy: -3.0, phase: 0, momentum_phase: 0, continuous: true, x: 0.6, y: 0.5, modifiers: 0 },
+            InputEvent::Magnify { delta: 0.1, phase: 1 },
+            InputEvent::Key { code: 80, down: true, is_repeat: false, modifiers: 0 },
+            InputEvent::Key { code: 80, down: false, is_repeat: false, modifiers: 0 },
+            InputEvent::FlagsChanged { code: 56, modifiers: 1 << 17 },
+        ] {
+            counts.count(&event);
+        }
+        assert_eq!(counts, InputCounts { moves: 2, buttons: 2, scrolls: 2, keys: 3 });
+        assert_eq!(counts.total(), 9);
     }
 }
