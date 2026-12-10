@@ -87,6 +87,8 @@ private struct MenuBarContent: View {
 /// choice half way), REMOTEMAC_RESIZE=WxH (resize the window half way),
 /// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
 /// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission),
+/// REMOTEMAC_TEST_CLIPBOARD=name (keeps a pasteboard of that name, not this Mac's clipboard, the same as the
+/// host's: what is put on it goes to the host, and what the host copies comes to it),
 /// REMOTEMAC_TEST_CAMERA=1 (the viewer's camera on Automatic: this Mac's camera is sent while an app on the
 /// host has the RemoteMac Camera open, which something else has to do; needs camera permission),
 /// REMOTEMAC_JITTER=ms, REMOTEMAC_LOSS=percent, REMOTEMAC_STALL=ms (make the network between the two halves
@@ -167,6 +169,10 @@ final class SelfTest {
         }
         testMic = env["REMOTEMAC_TEST_MIC"] != nil
         if testMic { settings.micMode = .on }
+        if let name = env["REMOTEMAC_TEST_CLIPBOARD"], !name.isEmpty {
+            ClipboardSync.standInName = name
+            settings.syncClipboard = true
+        }
         testCamera = env["REMOTEMAC_TEST_CAMERA"] != nil
         if testCamera { settings.cameraMode = .auto }
         let session = ViewerSession(target: target, accessKey: key, settings: settings)
