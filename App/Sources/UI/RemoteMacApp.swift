@@ -87,6 +87,8 @@ private struct MenuBarContent: View {
 /// choice half way), REMOTEMAC_RESIZE=WxH (resize the window half way),
 /// REMOTEMAC_TEST_INPUT=1 (briefly moves the pointer and taps F19 to prove input injection works),
 /// REMOTEMAC_TEST_MIC=1 (sends this Mac's microphone through the uplink; needs microphone permission),
+/// REMOTEMAC_TEST_CAMERA=1 (the viewer's camera on Automatic: this Mac's camera is sent while an app on the
+/// host has the RemoteMac Camera open, which something else has to do; needs camera permission),
 /// REMOTEMAC_JITTER=ms, REMOTEMAC_LOSS=percent, REMOTEMAC_STALL=ms (make the network between the two halves
 /// behave like Wi-Fi: packets held up by a random time up to so many milliseconds, lost, or all stopped for
 /// so long every 2.5 s),
@@ -102,6 +104,9 @@ final class SelfTest {
     private var timer: Timer?
     private var inputResult = "not run"
     private var testMic = false
+    private var testCamera = false
+    /// The host is one already running, not one started here: what reached it is for it to say.
+    private var hostIsElsewhere = false
     private var micPackets = 0
     private var micPeak: Float = 0
     private var failures: [String] = []
@@ -130,6 +135,7 @@ final class SelfTest {
                 target = .address(host: external, port: RemoteMacService.defaultPort)
             }
             print("selftest: the host is the one already running at \(external)")
+            hostIsElsewhere = true
         } else {
             server.onEvent = { event in print("selftest host: \(event)") }
             server.start(config: HostConfiguration(accessKey: key, hostName: "selftest", port: port, muteSpeakers: false, advertise: false))
@@ -161,6 +167,8 @@ final class SelfTest {
         }
         testMic = env["REMOTEMAC_TEST_MIC"] != nil
         if testMic { settings.micMode = .on }
+        testCamera = env["REMOTEMAC_TEST_CAMERA"] != nil
+        if testCamera { settings.cameraMode = .auto }
         let session = ViewerSession(target: target, accessKey: key, settings: settings)
         session.assumeHostDevices = testMic
         let jitter = env["REMOTEMAC_JITTER"].flatMap { Double($0) } ?? 0, loss = env["REMOTEMAC_LOSS"].flatMap { Double($0) } ?? 0
@@ -223,6 +231,9 @@ final class SelfTest {
                          s.stats.displayHz, s.stats.latencyMs, s.stats.latencyP95Ms,
                          s.stats.frameIntervalP95Ms, s.stats.frameIntervalMaxMs, s.stats.playoutDelayMs, s.stats.decodeMs, s.stats.bitrateMbps, s.stats.rttMs,
                          s.stats.lostPackets, s.stats.keyframeRequests, s.stats.audioPackets, display))
+            if self.testCamera || self.testMic {
+                print("selftest viewer: the host wants camera=\(s.hostWantsCamera) microphone=\(s.hostWantsMic); sending camera=\(s.cameraLive) microphone=\(s.micLive)")
+            }
             if let h = self.server.currentStats {
                 print(String(format: "selftest host:   %dx%d captured=%.0f sent=%.0f lost=%.0f fps encode=%.1fms bitrate=%.1f/%.0fMbps  mic packets=%d peak=%.3f (viewer mic live=%@)",
                              h.width, h.height, h.capturedFPS, h.fps, h.lostFPS, h.encodeMs, h.bitrateMbps, h.targetMbps, h.micPackets, h.micPeak, "\(s.micLive)"))
@@ -318,7 +329,9 @@ final class SelfTest {
                          steady.count, fps, hitches, skipped, latency, latencyP95, pacing, worstGap, steady.last?.audioPackets ?? 0, inputResult))
             if (steady.last?.audioPackets ?? 0) == 0 { failures.append("no system audio arrived") }
             if wantsMadeDisplay, !sawMadeDisplay { failures.append("the stream never came from a display made for the viewer") }
-            if testMic {
+            if testMic, hostIsElsewhere {
+                print("selftest microphone: sent to the host that was already running, which counts what reached it")
+            } else if testMic {
                 print(String(format: "selftest microphone: %d packets reached the host (%.0f/s expected 200), peak level %.3f", micPackets, Double(micPackets) / Double(max(1, samples.count)), micPeak))
                 if micPackets < 100 * steady.count { failures.append("microphone audio did not reach the host") }
                 if micPeak <= 0 { failures.append("microphone audio was pure silence") }
