@@ -22,12 +22,58 @@ pub struct JitterStats {
     pub target_ms: f64,
 }
 
+/// Sound this far above the target (seconds) is more than the link's unevenness accounts for:
+/// it is what a stall left behind, and is played off instead of kept as delay.
+const CATCH_UP_ABOVE: f64 = 0.012;
+/// How much faster than it was recorded sound is played while catching up, at most: 3%, a
+/// quarter-tone for the second or two it lasts.
+const CATCH_UP_RATE: f64 = 0.03;
+/// Quieter than this (about −50 dB) is a pause, which can be passed over with nobody the
+/// wiser: the cheapest way there is to get rid of delay.
+const QUIET: f32 = 0.003;
+/// A pause is only passed over if it lasts this long (seconds): a loud sound crossing zero
+/// is quiet for a sample or two as well.
+const QUIET_RUN: f64 = 0.002;
+/// How far back the buffer looks when it settles how much to hold: this many parts of this
+/// many seconds each (the part now filling and the ones before it, so ten to twelve seconds).
+/// What the link did in that time is what it is taken to be like.
+const MEMORY_PARTS: usize = 6;
+const MEMORY_PART: f64 = 2.0;
+/// Held over what the deepest dip in that time needed (seconds).
+const MARGIN: f64 = 0.003;
+/// A raise of no more than this (seconds) is made the first time the buffer runs dry: it costs
+/// little. A larger one waits for the buffer to run dry again within the time looked back
+/// over: one stall is not worth holding everything back for, and stalls that keep coming are.
+const CHEAP_RAISE: f64 = 0.015;
+/// The target only comes down for more than this (seconds).
+const STEADY: f64 = 0.002;
+
 /// What only the pulling side touches.
 struct Consumer {
     frac: f64,
     buffering: bool,
     smoothed_fill: f64,
-    clean_since: usize,
+    /// The fill averaged over a twentieth of a second or so: what a stall left shows in it at
+    /// once, the two-at-a-time arrival of packets hardly at all.
+    quick_fill: f64,
+    /// It ran dry, and nothing has arrived since: how many frames of silence that has been.
+    starving: Option<usize>,
+    /// What the target was when it ran dry.
+    ran_dry_at: usize,
+    /// How far below the target the buffer has got (frames) since sound last arrived: a dip
+    /// that is not over yet, and may still end with the buffer dry.
+    dipping: usize,
+    /// In each part of the time looked back over: how far below the target the buffer got and
+    /// came back from (frames), which is about how long the link's longest stall in it lasted...
+    dips: [usize; MEMORY_PARTS],
+    /// ...how many times it ran dry...
+    dry: [u8; MEMORY_PARTS],
+    /// ...and how much would have seen it through the longest stall it ran dry in, where
+    /// nothing has been done about that: one stall is not held for until there is another.
+    stalls: [usize; MEMORY_PARTS],
+    /// The part now filling, and how many frames of it have gone by.
+    part: usize,
+    part_frames: usize,
     /// The last "start buffering again" from the pushing side that was acted on.
     generation: u32,
 }
@@ -99,7 +145,21 @@ impl AudioJitterBuffer {
             overflows: AtomicUsize::new(0),
             lost_packets: AtomicUsize::new(0),
             producer: Mutex::new(None),
-            consumer: UnsafeCell::new(Consumer { frac: 0.0, buffering: true, smoothed_fill: min_target as f64, clean_since: 0, generation: 0 }),
+            consumer: UnsafeCell::new(Consumer {
+                frac: 0.0,
+                buffering: true,
+                smoothed_fill: min_target as f64,
+                quick_fill: min_target as f64,
+                starving: None,
+                ran_dry_at: min_target,
+                dipping: 0,
+                dips: [0; MEMORY_PARTS],
+                dry: [0; MEMORY_PARTS],
+                stalls: [0; MEMORY_PARTS],
+                part: 0,
+                part_frames: 0,
+                generation: 0,
+            }),
             pulling: AtomicBool::new(false),
         }
     }
@@ -249,13 +309,26 @@ impl AudioJitterBuffer {
         if generation != s.generation {
             s.generation = generation;
             s.buffering = true;
+            // Told to wait, which is no stall of the link's.
+            s.starving = None;
         }
         let mut fill = (written - read) as usize;
+        target = self.look_back(s, frames, target);
 
         if s.buffering {
+            // How long a stall lasted is known when the first sound after it arrives.
+            if let Some(starved) = s.starving {
+                if fill == 0 {
+                    s.starving = Some(starved.saturating_add(frames));
+                } else {
+                    s.starving = None;
+                    target = self.ran_dry(s, s.ran_dry_at.saturating_add(starved), frames, target);
+                }
+            }
             if fill >= target {
                 s.buffering = false;
                 s.smoothed_fill = fill as f64;
+                s.quick_fill = fill as f64;
                 s.frac = 0.0;
             } else {
                 out[..total].fill(0.0);
@@ -270,7 +343,23 @@ impl AudioJitterBuffer {
             read += drop as u64;
             fill -= drop;
             s.smoothed_fill = fill as f64;
+            s.quick_fill = fill as f64;
             self.overflows.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // What a stall left behind (the sound that arrived all at once after it) is delay for
+        // as long as it stays. A pause in it is passed over, which nobody hears...
+        s.quick_fill += (fill as f64 - s.quick_fill) * 0.1;
+        let behind = s.quick_fill - target as f64;
+        if behind > rate * CATCH_UP_ABOVE {
+            let most = ((behind - rate * CATCH_UP_ABOVE * 0.5) as usize).min(fill.saturating_sub(target));
+            let passed = self.quiet_run(read, most, (rate * QUIET_RUN) as usize);
+            if passed > 0 {
+                read += passed as u64;
+                fill -= passed;
+                s.smoothed_fill -= passed as f64;
+                s.quick_fill -= passed as f64;
+            }
         }
 
         // Slow control loop on the average fill level.
@@ -281,11 +370,25 @@ impl AudioJitterBuffer {
         if error.abs() > deadband {
             ratio = 1.0 + (error / rate * 0.25).clamp(-0.005, 0.005);
         }
+        // ...and the rest is played a shade fast until it is gone, which takes seconds where
+        // the loop above, made for two clocks drifting apart, would take a minute.
+        let behind = s.quick_fill - target as f64;
+        if behind > rate * CATCH_UP_ABOVE {
+            ratio = ratio.max(1.0 + ((behind / rate - CATCH_UP_ABOVE) * 2.0).min(CATCH_UP_RATE));
+        }
 
+        // A dip is over, and counts, when the buffer is fuller again than it was. (One that
+        // ends with the buffer dry is a stall, and is looked at when that is over.)
+        let dip = target.saturating_sub(fill);
+        if dip < s.dipping {
+            s.dips[s.part] = s.dips[s.part].max(s.dipping);
+        }
+        s.dipping = dip;
         let needed = (frames as f64 * ratio + s.frac).ceil() as usize + 1;
         let mut index = (read % capacity as u64) as usize;
         if fill < needed {
-            // Underrun: play out what's left, then silence, and hold more next time.
+            // Underrun: play out what's left, then silence. (Whether to hold more from now on
+            // is settled when sound arrives again and it is known how long this lasted.)
             let available = fill;
             let playable = available.min(frames);
             for f in 0..playable {
@@ -306,9 +409,9 @@ impl AudioJitterBuffer {
                 read += fill as u64;
                 s.buffering = true;
                 self.underruns.fetch_add(1, Ordering::Relaxed);
-                target = self.max_target.min(target + (rate * 0.010) as usize);
-                self.target.store(target, Ordering::Relaxed);
-                s.clean_since = 0;
+                s.starving = Some(frames - playable);
+                s.ran_dry_at = target;
+                s.dipping = 0;
             }
             self.read.store(read, Ordering::Release);
             return;
@@ -356,12 +459,82 @@ impl AudioJitterBuffer {
         }
         self.read.store(read, Ordering::Release);
 
-        // After a long clean stretch, drift the target back down toward the minimum.
-        s.clean_since += frames;
-        if s.clean_since > (rate * 20.0) as usize && target > self.min_target {
-            self.target.store(self.min_target.max(target - (rate * 0.005) as usize), Ordering::Relaxed);
-            s.clean_since = 0;
+    }
+
+    /// How much to hold to see a dip of `deepest` frames through when the device takes
+    /// `frames` at a time: the dip, what the device takes at once, and a little over.
+    fn to_hold(&self, deepest: usize, frames: usize) -> usize {
+        let wanted = deepest.saturating_add(frames).saturating_add((self.sample_rate * MARGIN) as usize);
+        wanted.clamp(self.min_target, self.max_target.max(self.min_target))
+    }
+
+    /// `frames` more have gone by. Every time a part of the time looked back over is full, the
+    /// oldest is forgotten and the target is set to what the rest calls for: down, once the
+    /// stalls it was raised for have stopped (every millisecond of it is delay), and up by the
+    /// little it takes when the buffer has come close to running dry. Returns the target.
+    fn look_back(&self, s: &mut Consumer, frames: usize, target: usize) -> usize {
+        s.part_frames += frames;
+        if s.part_frames < (self.sample_rate * MEMORY_PART) as usize {
+            return target;
         }
+        s.part_frames = 0;
+        s.part = (s.part + 1) % MEMORY_PARTS;
+        s.dips[s.part] = 0;
+        s.dry[s.part] = 0;
+        s.stalls[s.part] = 0;
+        let wanted = self.to_hold(s.dips.iter().copied().max().unwrap_or(0), frames);
+        let steady = (self.sample_rate * STEADY) as usize;
+        if wanted > target || wanted + steady < target {
+            self.target.store(wanted, Ordering::Relaxed);
+            return wanted;
+        }
+        target
+    }
+
+    /// The buffer ran dry, and `needed` frames in it would have seen the stall through.
+    /// Returns the target from now on.
+    fn ran_dry(&self, s: &mut Consumer, needed: usize, frames: usize, target: usize) -> usize {
+        // A stall longer than is ever held for: the sender stopped, or the link is gone.
+        // Holding more would not have helped, and is not done on its account.
+        if self.to_hold(needed, frames) >= self.max_target {
+            return target;
+        }
+        s.stalls[s.part] = s.stalls[s.part].max(needed);
+        s.dry[s.part] = s.dry[s.part].saturating_add(1);
+        let times: usize = s.dry.iter().map(|n| *n as usize).sum();
+        let longest = s.stalls.iter().copied().max().unwrap_or(0);
+        let wanted = self.to_hold(longest.max(s.dips.iter().copied().max().unwrap_or(0)), frames);
+        if wanted > target && (wanted - target <= (self.sample_rate * CHEAP_RAISE) as usize || times > 1) {
+            // Held for from now on, and for as long as they are remembered.
+            for (dip, stall) in s.dips.iter_mut().zip(&mut s.stalls) {
+                *dip = (*dip).max(std::mem::take(stall));
+            }
+            self.target.store(wanted, Ordering::Relaxed);
+            return wanted;
+        }
+        target
+    }
+
+    /// How many frames from `read` on, `most` at the most, are a pause that can be passed
+    /// over: quiet on every channel, for at least `least` frames together. 0 if what comes
+    /// next is not one. Takes no lock and allocates nothing.
+    fn quiet_run(&self, read: u64, most: usize, least: usize) -> usize {
+        if most < least.max(1) {
+            return 0;
+        }
+        let mut index = (read % self.capacity as u64) as usize;
+        let mut run = 0;
+        while run < most {
+            if (0..self.channels).any(|c| self.sample(index, c).abs() > QUIET) {
+                break;
+            }
+            run += 1;
+            index += 1;
+            if index == self.capacity {
+                index = 0;
+            }
+        }
+        if run >= least { run } else { 0 }
     }
 }
 
