@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use remotemac_core::{
-    AudioJitterBuffer, BitrateController, Clock, ControlMessage, HostReport, MediaEvent, Opener, PcmPacketizer, ReceiverReport, RollingStat, SessionKeys,
-    StreamInfo, VideoCodec, VideoRequest, Welcome, info,
+    AudioJitterBuffer, BitrateController, Clock, ControlMessage, HostReport, InputEvent, MediaEvent, Opener, PcmPacketizer, ReceiverReport, RollingStat,
+    SessionKeys, StreamInfo, VideoCodec, VideoRequest, Welcome, info,
 };
 use remotemac_macos::camera::VirtualCameraFeeder;
 use remotemac_macos::capture::{CaptureConfig, CaptureHandlers, Geometry, ScreenCapturer, SystemAudio};
@@ -25,7 +25,7 @@ use remotemac_macos::codec::{EncodedFrame, EncoderSettings, VideoDecoder, VideoE
 use remotemac_macos::cursor::CursorMonitor;
 use remotemac_macos::display::HostDisplayManager;
 use remotemac_macos::input::InputInjector;
-use remotemac_macos::mic::{AudioDeviceOutput, SpeakerMuter, VirtualMic};
+use remotemac_macos::mic::{AudioDeviceOutput, VirtualMic};
 use remotemac_macos::system::Activity;
 use remotemac_macos::util::{PIXEL_FORMAT_420V, PIXEL_FORMAT_BGRA};
 use remotemac_macos::{PixelBuffer, Worker};
@@ -53,6 +53,26 @@ const MAX_STILLS: usize = 40;
 const WATCHING_BELOW_FPS: u8 = 15;
 /// The least a viewer can hold the stream to.
 const LEAST_BITRATE: i64 = 250_000;
+/// The longest what the viewer types and clicks waits for text of its to reach the clipboard
+/// (see [`HeldInput`]): past that the main thread is stuck, and waiting helps nobody.
+const CLIPBOARD_WAIT: Duration = Duration::from_millis(500);
+/// When the clipboard is looked at after the viewer did something that may have copied, ahead
+/// of the timer's next turn: soon, for an app that copies at once, and again for a slow one.
+const COPY_LOOKS: [Duration; 2] = [Duration::from_millis(70), Duration::from_millis(180)];
+/// ⌘ in an event's modifiers, and the keys that copy with it.
+const COMMAND: u32 = 1 << 20;
+const KEY_X: u16 = 7;
+const KEY_C: u16 = 8;
+
+/// What the viewer typed and clicked while text it sent was still on its way to the
+/// clipboard, which is the main thread's to set. It is done once the text is there, in the
+/// order it came: a paste typed right behind a copy pastes that copy, not the one before.
+struct HeldInput {
+    /// Texts still on their way.
+    pending: usize,
+    since: std::time::Instant,
+    events: Vec<InputEvent>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
@@ -134,6 +154,10 @@ struct Queue {
     last_report: Option<ReceiverReport>,
     uplink_camera: bool,
     uplink_mic: bool,
+    /// Whether the viewer says it is sending its camera, and its microphone.
+    said_uplink: (bool, bool),
+    /// Whether they are taken: this Mac takes one viewer's at a time (see [`devices`]).
+    takes_devices: bool,
     last_demand: Option<(bool, bool)>,
     activity: Option<Activity>,
 }
@@ -144,6 +168,11 @@ type OnClosed = Box<dyn Fn(&Session, Option<String>) + Send + Sync>;
 pub(crate) struct Session {
     pub(crate) id: u64,
     pub(crate) client_name: String,
+    /// Which of this Mac's screens the viewer is shown: 0 its desktop, 1 and up a screen of
+    /// its own beside it.
+    screen: u8,
+    /// How many screens beside its desktop this Mac shows.
+    extra_screens: u8,
     config: Arc<HostConfig>,
     control: ControlSender,
     keys: SessionKeys,
@@ -166,8 +195,12 @@ pub(crate) struct Session {
     camera_queue: Worker,
     injector: InputInjector,
     cursor_monitor: CursorMonitor,
-    muter: SpeakerMuter,
+    /// This session is one of those the speakers are muted for (see [`speakers`]).
+    muted: AtomicBool,
     clipboard: ClipboardSync,
+    held_input: Mutex<Option<HeldInput>>,
+    /// The clipboard is already about to be looked at early (see [`COPY_LOOKS`]).
+    copy_looks: AtomicBool,
 
     audio_packetizer: Mutex<PcmPacketizer>,
     mic_jitter: Arc<AudioJitterBuffer>,
@@ -198,6 +231,101 @@ fn fresh_bitrate(maximum: i64) -> BitrateController {
     BitrateController::new(20_000_000.min(maximum), 2_000_000.min(maximum), maximum)
 }
 
+/// Whether something the viewer did may have copied: ⌘C or ⌘X going down, or a mouse button
+/// coming up (the click on a menu's Copy).
+fn may_copy(event: &InputEvent) -> bool {
+    match *event {
+        InputEvent::Key { code, down: true, is_repeat: false, modifiers } => modifiers & COMMAND != 0 && (code == KEY_C || code == KEY_X),
+        InputEvent::MouseButton { down: false, .. } => true,
+        _ => false,
+    }
+}
+
+/// This Mac's speakers, muted for as long as any session wants them to be. (Each session
+/// muting and restoring for itself would have the first to leave turn the sound on under the
+/// others, and the last put back the muting the one before it found.)
+mod speakers {
+    use std::sync::Mutex;
+
+    use remotemac_macos::mic::SpeakerMuter;
+
+    static MUTED: Mutex<(usize, Option<SpeakerMuter>)> = Mutex::new((0, None));
+
+    /// One more session wants them muted.
+    pub(super) fn mute() {
+        let mut muted = MUTED.lock().unwrap();
+        muted.0 += 1;
+        if muted.0 == 1 {
+            muted.1.get_or_insert_with(SpeakerMuter::new).mute();
+        }
+    }
+
+    /// One of those that did no longer does.
+    pub(super) fn restore() {
+        let mut muted = MUTED.lock().unwrap();
+        muted.0 = muted.0.saturating_sub(1);
+        if muted.0 == 0
+            && let Some(muter) = &muted.1
+        {
+            muter.restore();
+        }
+    }
+}
+
+/// Whose camera and microphone this Mac takes, of the viewers it is showing its screens to.
+/// It has one of each for a viewer's to be, and two at once would be two voices in one
+/// microphone, or one voice twice and a moment apart from a viewer that has two of its
+/// screens. They are those of a viewer that has a screen opened up to work on, before one
+/// that only watches, and of the lowest screen's first: the desktop's, where that is one.
+mod devices {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Each session that is shown a screen: whether it only watches, and which screen.
+    static SHOWN: Mutex<BTreeMap<u64, (bool, u8)>> = Mutex::new(BTreeMap::new());
+
+    /// `session` is shown `screen`, and only watches it or has it opened up. Says whether
+    /// its viewer's are the ones taken, as things are.
+    pub(super) fn taken_from(session: u64, screen: u8, watches: bool) -> bool {
+        let mut shown = SHOWN.lock().unwrap();
+        shown.insert(session, (watches, screen));
+        first(&shown) == Some(session)
+    }
+
+    /// Whether `session`'s are the ones taken. (Not one that has yet to say what it is shown.)
+    pub(super) fn are_taken_from(session: u64) -> bool {
+        first(&SHOWN.lock().unwrap()) == Some(session)
+    }
+
+    /// `session` is shown nothing any more.
+    pub(super) fn gone(session: u64) {
+        SHOWN.lock().unwrap().remove(&session);
+    }
+
+    fn first(shown: &BTreeMap<u64, (bool, u8)>) -> Option<u64> {
+        shown.iter().min_by_key(|(session, (watches, screen))| (*watches, *screen, **session)).map(|(session, _)| *session)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn one_viewers_camera_and_microphone_are_taken_at_a_time() {
+            let shown = |sessions: &[(u64, bool, u8)]| sessions.iter().map(|(session, watches, screen)| (*session, (*watches, *screen))).collect::<BTreeMap<_, _>>();
+            assert_eq!(first(&shown(&[])), None);
+            // Tiles, all of them: the desktop's.
+            assert_eq!(first(&shown(&[(7, true, 2), (8, true, 0), (9, true, 1)])), Some(8));
+            // The one that's opened up, whichever screen it is.
+            assert_eq!(first(&shown(&[(7, false, 2), (8, true, 0), (9, true, 1)])), Some(7));
+            // Two viewers at work: the lower screen's.
+            assert_eq!(first(&shown(&[(7, false, 2), (8, true, 0), (9, false, 1)])), Some(9));
+            // With no desktop shown, the lowest screen there is.
+            assert_eq!(first(&shown(&[(7, true, 2), (9, true, 1)])), Some(9));
+        }
+    }
+}
+
 fn clamp_u16(value: usize) -> u16 {
     value.min(u16::MAX as usize) as u16
 }
@@ -214,6 +342,7 @@ impl Session {
         client_name: String,
         request: VideoRequest,
         config: Arc<HostConfig>,
+        extra_screens: u8,
         control: ControlSender,
         keys: SessionKeys,
         token: Vec<u8>,
@@ -249,13 +378,18 @@ impl Session {
             };
             let source: Box<dyn FrameSource> = match config.source {
                 HostSource::Screen => Box::new(ScreenCapturer::new(handlers)),
-                HostSource::TestPattern { width, height, hue } => Box::new(TestPattern::new(width, height, hue, handlers)),
+                // (Each screen its own colour, to tell them apart as hosts are.)
+                HostSource::TestPattern { width, height, hue } => {
+                    Box::new(TestPattern::new(width, height, (hue + 0.23 * f32::from(request.screen)).fract(), handlers))
+                }
             };
             let ceiling = viewer_ceiling(&request);
             let clipboard = ClipboardSync::on(config.clipboard_name.as_deref());
             Session {
                 id,
                 client_name,
+                screen: request.screen,
+                extra_screens,
                 config,
                 control,
                 keys,
@@ -309,8 +443,10 @@ impl Session {
                 camera_queue: Worker::new("remotemac.host.camera"),
                 injector: InputInjector::new(),
                 cursor_monitor: CursorMonitor::new(),
-                muter: SpeakerMuter::new(),
+                muted: AtomicBool::new(false),
                 clipboard,
+                held_input: Mutex::new(None),
+                copy_looks: AtomicBool::new(false),
                 audio_packetizer: Mutex::new(PcmPacketizer::new(2)),
                 mic_output: AudioDeviceOutput::new(mic_jitter.clone()),
                 mic_jitter,
@@ -356,6 +492,7 @@ impl Session {
             session_token: self.token.clone(),
             has_virtual_camera: self.offers_devices() && (self.stands_in() || VirtualCameraFeeder::is_available()),
             has_virtual_mic: self.offers_devices() && (self.stands_in() || VirtualMic::is_available()),
+            extra_screens: self.extra_screens,
         })
     }
 
@@ -387,6 +524,8 @@ impl Session {
             last_report: None,
             uplink_camera: false,
             uplink_mic: false,
+            said_uplink: (false, false),
+            takes_devices: false,
             last_demand: None,
             activity: None,
         };
@@ -474,6 +613,10 @@ impl Session {
 
     /// What arrives from the viewer over the media transport: its camera and its microphone.
     fn media_event(self: &Arc<Self>, event: MediaEvent) {
+        // Another viewer's are the ones this Mac takes: what this one sends is left.
+        if matches!(event, MediaEvent::VideoFrame(_) | MediaEvent::Audio { .. }) && !devices::are_taken_from(self.id) {
+            return;
+        }
         match event {
             MediaEvent::VideoFrame(frame) => self.handle_camera_frame(frame.data),
             MediaEvent::NeedKeyframe => self.control.send(&ControlMessage::RequestKeyframe),
@@ -495,14 +638,85 @@ impl Session {
         }
     }
 
+    // MARK: Input, and the clipboard it may depend on
+
+    /// Does what the viewer typed, clicked or moved: now, or behind text of its that is still
+    /// on its way to the clipboard. From the session's task.
+    fn input(&self, event: InputEvent) {
+        let mut held = self.held_input.lock().unwrap();
+        match held.as_mut() {
+            Some(waiting) if waiting.since.elapsed() < CLIPBOARD_WAIT => {
+                waiting.events.push(event);
+                return;
+            }
+            // Waited long enough: what was held goes first, as it came.
+            Some(_) => {
+                for event in held.take().map(|waiting| waiting.events).unwrap_or_default() {
+                    self.inject(&event);
+                }
+            }
+            None => {}
+        }
+        // Still under the lock, so nothing let go of meanwhile lands after this.
+        self.inject(&event);
+    }
+
+    fn inject(&self, event: &InputEvent) {
+        if self.config.inject_input {
+            self.injector.handle(event);
+        }
+    }
+
+    /// Text for the clipboard is on its way to the main thread: input waits behind it.
+    fn hold_input(&self) {
+        let mut held = self.held_input.lock().unwrap();
+        match held.as_mut() {
+            Some(waiting) => waiting.pending += 1,
+            None => *held = Some(HeldInput { pending: 1, since: std::time::Instant::now(), events: Vec::new() }),
+        }
+    }
+
+    /// The text is on the clipboard. Main thread.
+    fn release_input(&self) {
+        let mut held = self.held_input.lock().unwrap();
+        let Some(waiting) = held.as_mut() else { return };
+        waiting.pending = waiting.pending.saturating_sub(1);
+        if waiting.pending == 0 {
+            for event in held.take().map(|waiting| waiting.events).unwrap_or_default() {
+                self.inject(&event);
+            }
+        }
+    }
+
+    /// The viewer may have copied something here (⌘C, ⌘X, a menu's Copy): it is looked for
+    /// ahead of the timer, so that a paste on the viewer's Mac a moment later has it. From
+    /// the session's task.
+    fn look_for_a_copy(self: &Arc<Self>) {
+        if !self.config.sync_clipboard || self.copy_looks.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            for wait in COPY_LOOKS {
+                tokio::time::sleep(wait).await;
+                let Some(me) = me.upgrade() else { return };
+                if wait == COPY_LOOKS[COPY_LOOKS.len() - 1] {
+                    me.copy_looks.store(false, Ordering::Release);
+                }
+                me.clipboard.look_soon();
+            }
+        });
+    }
+
     // MARK: Control messages
 
     fn handle(self: &Arc<Self>, queue: &mut Queue, message: ControlMessage) {
         match message {
             ControlMessage::Input(event) => {
                 self.shared.lock().unwrap().stats.input.count(&event);
-                if self.config.inject_input {
-                    self.injector.handle(&event);
+                self.input(event);
+                if may_copy(&event) {
+                    self.look_for_a_copy();
                 }
             }
             ControlMessage::RequestKeyframe => self.force_keyframe(),
@@ -547,10 +761,20 @@ impl Session {
                 self.reconfigure_capture(queue);
             }
             ControlMessage::ReceiverReport(report) => self.handle_report(queue, report),
-            ControlMessage::UplinkState { camera, microphone } => self.set_uplink(queue, camera, microphone),
+            ControlMessage::UplinkState { camera, microphone } => {
+                queue.said_uplink = (camera, microphone);
+                self.takes_devices(queue);
+                self.set_uplink(queue, camera, microphone);
+            }
             ControlMessage::Clipboard(text) => {
                 if self.config.sync_clipboard {
-                    self.clipboard.apply(&text);
+                    self.hold_input();
+                    let me = Arc::downgrade(self);
+                    self.clipboard.apply_then(&text, move || {
+                        if let Some(me) = me.upgrade() {
+                            me.release_input();
+                        }
+                    });
                 }
             }
             ControlMessage::Bye { .. } => self.finish(queue, Some("Viewer disconnected".to_string())),
@@ -573,7 +797,13 @@ impl Session {
             }
         }
         let client_cursor = request.client_side_cursor && CursorMonitor::is_supported();
-        self.client_cursor.store(client_cursor, Ordering::Release);
+        if client_cursor && !self.client_cursor.swap(client_cursor, Ordering::AcqRel) {
+            // From now on the viewer draws the pointer, and has to be told what it looks like:
+            // nothing it was "sent" while the pointer was in the picture ever went out.
+            self.cursor_monitor.announce();
+        } else {
+            self.client_cursor.store(client_cursor, Ordering::Release);
+        }
         // A viewer that asks for a few frames a second (a tile among many) gets a few; one that
         // is not looking at all gets the picture kept up to date and no more.
         let wanted = if request.max_fps < WATCHING_BELOW_FPS { (request.max_fps as usize).max(1) } else { (request.max_fps as usize).min(120) };
@@ -598,12 +828,22 @@ impl Session {
         queue.display_request.expect("set just above")
     }
 
-    /// Which display the viewer sees: this Mac's own, or one made to fit the viewer.
-    fn prepare_display(&self, request: &VideoRequest, will_switch: &mut dyn FnMut()) -> Option<u32> {
+    /// Which display the viewer sees: this Mac's own (`None`), one made to fit the viewer,
+    /// or, for a screen beside the desktop, the display that is that screen. An error if
+    /// that one can't be made: there is nothing else to show in its place.
+    fn prepare_display(&self, request: &VideoRequest, will_switch: &mut dyn FnMut()) -> Result<Option<u32>, String> {
         if !self.source.shows_a_display() {
-            return None;
+            return Ok(None);
         }
-        HostDisplayManager::shared().prepare(request, self.id, will_switch)
+        if self.screen == 0 {
+            return Ok(HostDisplayManager::shared().prepare(request, self.id, will_switch));
+        }
+        // A viewer that is only watching says nothing of the room it would have.
+        let fit = (request.max_fps >= WATCHING_BELOW_FPS).then_some(request);
+        match HostDisplayManager::shared().prepare_extra(self.screen, fit, self.id) {
+            Some(id) => Ok(Some(id)),
+            None => Err(format!("This Mac couldn't make screen {} beside its desktop", self.screen + 1)),
+        }
     }
 
     /// The most the stream may use: what the viewer allows, and no more than this picture can
@@ -632,14 +872,23 @@ impl Session {
             self.injector.wake_display(); // a sleeping display captures as black
         }
         if self.config.mute_speakers {
-            self.muter.mute();
+            if !self.muted.swap(true, Ordering::AcqRel) {
+                speakers::mute();
+            }
         }
 
         let config = self.capture_config(queue);
         let request = self.display_request(queue);
         let me = self.clone();
         self.capture_work.run(move || {
-            let display_id = me.prepare_display(&request, &mut || {});
+            let display_id = match me.prepare_display(&request, &mut || {}) {
+                Ok(display_id) => display_id,
+                Err(why) => {
+                    me.control.send(&ControlMessage::Bye { reason: why.clone() });
+                    me.close(Some(why));
+                    return;
+                }
+            };
             match me.source.start(config, display_id) {
                 Ok(geometry) => {
                     me.injector.set_display_bounds(geometry.bounds);
@@ -704,11 +953,19 @@ impl Session {
             }
             // A display made for the viewer follows its window.
             let mut restart = false;
-            let display_id = me.prepare_display(&request, &mut || {
+            let prepared = me.prepare_display(&request, &mut || {
                 // The desktop is moving to another display: the capture can't follow it across.
                 me.source.stop();
                 restart = true;
             });
+            let display_id = match prepared {
+                Ok(display_id) => display_id,
+                Err(why) => {
+                    me.control.send(&ControlMessage::Bye { reason: why.clone() });
+                    me.close(Some(why));
+                    return;
+                }
+            };
             let geometry = if restart {
                 match me.source.start(config, display_id) {
                     Ok(geometry) => Some(geometry),
@@ -775,7 +1032,10 @@ impl Session {
         if !self.source.shows_a_display() {
             return false;
         }
-        let made = HostDisplayManager::current_id();
+        let made = match self.screen {
+            0 => HostDisplayManager::current_id(),
+            screen => HostDisplayManager::shared().extra_id(screen),
+        };
         made != 0 && geometry.display_id == made
     }
 
@@ -1129,9 +1389,23 @@ impl Session {
 
     // MARK: Uplink (the viewer's camera and microphone)
 
+    /// Whether this viewer's camera and microphone are the ones this Mac takes, as things are
+    /// (see [`devices`]). When that changes, what it says it sends is taken up or let go.
+    fn takes_devices(self: &Arc<Self>, queue: &mut Queue) -> bool {
+        let takes = devices::taken_from(self.id, self.screen, queue.request.max_fps < WATCHING_BELOW_FPS);
+        if takes != queue.takes_devices {
+            queue.takes_devices = takes;
+            let (camera, microphone) = queue.said_uplink;
+            self.set_uplink(queue, camera, microphone);
+        }
+        takes
+    }
+
     fn set_uplink(self: &Arc<Self>, queue: &mut Queue, camera: bool, microphone: bool) {
-        // A viewer that sends what was not offered is not listened to.
-        let (camera, microphone) = (camera && self.offers_devices(), microphone && self.offers_devices());
+        // A viewer that sends what was not offered is not listened to, nor one that sends
+        // while another's are taken.
+        let taken = self.offers_devices() && queue.takes_devices;
+        let (camera, microphone) = (camera && taken, microphone && taken);
         if camera != queue.uplink_camera {
             queue.uplink_camera = camera;
             let me = self.clone();
@@ -1266,7 +1540,9 @@ impl Session {
             self.control.send(&ControlMessage::HostReport(report));
         }
         // Tell the viewer when an app here opens (or closes) the virtual camera / microphone,
-        // so it can switch its real devices on only while they are wanted.
+        // so it can switch its real devices on only while they are wanted: of this viewer,
+        // which they aren't while another's are the ones taken.
+        let takes = self.takes_devices(queue);
         let demand = match &self.config.stand_in_devices {
             Some(devices) => (devices.camera_wanted.load(Ordering::Relaxed), devices.mic_wanted.load(Ordering::Relaxed)),
             None => {
@@ -1278,6 +1554,7 @@ impl Session {
                 (offered && self.camera_wanted.load(Ordering::Acquire), offered && VirtualMic::is_in_use())
             }
         };
+        let demand = (demand.0 && takes, demand.1 && takes);
         if queue.last_demand != Some(demand) {
             queue.last_demand = Some(demand);
             self.control.send(&ControlMessage::DeviceDemand { camera: demand.0, microphone: demand.1 });
@@ -1294,19 +1571,23 @@ impl Session {
         if let Some(transport) = self.transport.get() {
             transport.close();
         }
+        devices::gone(self.id);
         if previous == STREAMING {
             if self.config.inject_input {
                 self.injector.release_all();
             }
-            if self.config.mute_speakers {
-                self.muter.restore();
+            if self.muted.swap(false, Ordering::AcqRel) {
+                speakers::restore();
             }
             self.mic_output.stop();
             let me = self.clone();
             self.capture_work.run(move || {
                 me.source.stop();
                 if me.source.shows_a_display() {
-                    HostDisplayManager::shared().release(me.id);
+                    match me.screen {
+                        0 => HostDisplayManager::shared().release(me.id),
+                        screen => HostDisplayManager::shared().release_extra(screen, me.id),
+                    }
                 }
             });
             let me = self.clone();

@@ -1,10 +1,12 @@
 //! rmgrid: several Macs in one window, as the app that embeds the viewer would show them.
 //!
 //! ```text
-//! rmgrid [options] HOST[:PORT]=KEY …
+//! rmgrid [options] HOST[:PORT][#SCREEN]=KEY …
 //! ```
 //!
 //! Each Mac is a tile; click one to open it up and work on it, ⌃⌥⎋ to make it a tile again.
+//! `#SCREEN` is one of a Mac's screens beside its desktop (1 and up), a tile of its own:
+//! `mini.local=KEY mini.local#1=KEY` is its desktop and the first screen beside it.
 //!
 //! Options, mostly for trying things from a script:
 //! - `--size WIDTHxHEIGHT`   the window's content size in points (default 1200x760)
@@ -156,7 +158,9 @@ mod macos {
                     }
                     println!("[{name}] {state:?}");
                 }
-                Event::Host { name: host, has_camera, has_microphone } => println!("[{name}] is \"{host}\" (camera {has_camera}, microphone {has_microphone})"),
+                Event::Host { name: host, has_camera, has_microphone, extra_screens } => {
+                    println!("[{name}] is \"{host}\" (camera {has_camera}, microphone {has_microphone}, {extra_screens} screens beside its desktop)")
+                }
                 Event::StreamSize { width, height, display_width, display_height } => {
                     println!("[{name}] stream {width}x{height}, display {display_width}x{display_height} pt")
                 }
@@ -309,7 +313,8 @@ mod macos {
     }
 
     struct Options {
-        targets: Vec<(Target, String)>,
+        /// Each with the screen of it asked for (0: its desktop) and its access key.
+        targets: Vec<(Target, u8, String)>,
         size: (f64, f64),
         activate: bool,
         view_only: bool,
@@ -325,7 +330,7 @@ mod macos {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--no-sound] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT]=KEY …"
+            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--no-sound] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT][#SCREEN]=KEY …"
         );
         std::process::exit(2);
     }
@@ -371,7 +376,13 @@ mod macos {
                         options.size = parsed.unwrap_or_else(|| usage());
                     }
                     other if !other.starts_with("--") => match other.rsplit_once('=') {
-                        Some((target, key)) if remotemac::AccessKey::is_valid(key) => options.targets.push((Target::parse(target), key.to_string())),
+                        Some((target, key)) if remotemac::AccessKey::is_valid(key) => {
+                            let (target, screen) = match target.rsplit_once('#') {
+                                Some((target, screen)) => (target, screen.parse().unwrap_or_else(|_| usage())),
+                                None => (target, 0),
+                            };
+                            options.targets.push((Target::parse(target), screen, key.to_string()))
+                        }
                         _ => usage(),
                     },
                     _ => usage(),
@@ -431,12 +442,13 @@ mod macos {
         let tiles = options
             .targets
             .iter()
-            .map(|(target, key)| {
+            .map(|(target, screen, key)| {
                 let name = match target {
                     Target::Address { host, port } => format!("{host}:{port}"),
                     Target::Found(found) => found.name.clone(),
                 };
-                let id = viewer.connect(target.clone(), key);
+                let name = if *screen == 0 { name } else { format!("{name}#{screen}") };
+                let id = viewer.connect_screen(target.clone(), key, *screen);
                 viewer.set_uplink(id, options.camera, options.mic);
                 Tile { id, name, lived: Cell::new(false) }
             })

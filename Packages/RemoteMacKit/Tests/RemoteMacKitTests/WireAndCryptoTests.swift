@@ -41,17 +41,20 @@ final class WireTests: XCTestCase {
     /// the defaults for them; an older app reading a newer one's simply stops where its version ends.
     func testMessagesFromBeforeTheDisplayFieldsStillDecode() throws {
         let request = VideoRequest(viewportWidth: 3024, viewportHeight: 1964, maxFPS: 120, maxBitrateKbps: 60_000, prefer444: false, clientSideCursor: true,
-                                   maxLongEdge: 0, viewportScale: 2, display: .matched, systemAudio: false, idle: true)
-        // What a viewer from before the sound and idle fields existed sends: taken to want sound, and
-        // to be looking.
-        var beforeTiles = request
+                                   maxLongEdge: 0, viewportScale: 2, display: .matched, systemAudio: false, idle: true, screen: 2)
+        // What a viewer from before a Mac had more screens than its desktop sends: the host takes it
+        // to want the desktop.
+        var beforeScreens = request
+        beforeScreens.screen = 0
+        // One from before the sound and idle fields existed: taken to want sound, and to be looking.
+        var beforeTiles = beforeScreens
         beforeTiles.systemAudio = true
         beforeTiles.idle = false
         // And one from before the display fields.
         var asSentBefore = beforeTiles
         asSentBefore.viewportScale = 0
         asSentBefore.display = .automatic
-        for (cut, expected) in [(2, beforeTiles), (4, asSentBefore)] {
+        for (cut, expected) in [(0, request), (1, beforeScreens), (3, beforeTiles), (5, asSentBefore)] {
             for message in [ControlMessage.videoRequest(request), .hello(Hello(clientName: "old", appVersion: "0.9", video: request))] {
                 let old = message.encoded().dropLast(cut) // what a viewer from before the fields existed sends
                 switch try ControlMessage(decoding: Data(old)) {
@@ -74,9 +77,17 @@ final class WireTests: XCTestCase {
 
         // A display choice from a later version that this one doesn't know: show the host's own.
         var future = ControlMessage.videoRequest(request).encoded()
-        future[future.count - 3] = 200
+        future[future.count - 4] = 200
         guard case let .videoRequest(v) = try ControlMessage(decoding: future) else { return XCTFail("not a video request") }
         XCTAssertEqual(v.display, .hostsOwn)
+
+        // A host from before there were more screens says nothing of them: it has none.
+        var welcome = Welcome(hostName: "mini", appVersion: "1.0", udpPort: 47823, sessionToken: Data((0..<16).map { UInt8($0) }), hasVirtualCamera: true, hasVirtualMic: true,
+                              extraScreens: 3)
+        let encoded = ControlMessage.welcome(welcome).encoded()
+        XCTAssertEqual(try ControlMessage(decoding: encoded), .welcome(welcome))
+        welcome.extraScreens = 0
+        XCTAssertEqual(try ControlMessage(decoding: Data(encoded.dropLast(1))), .welcome(welcome))
     }
 
     func testDisplayMadeToFitTheViewer() {

@@ -90,11 +90,16 @@ public struct VideoRequest: Equatable {
     public var systemAudio: Bool
     /// Nobody is looking (the viewer's panel is hidden): about a frame a second is plenty, and no sound.
     public var idle: Bool
+    /// Which of the host's screens: 0 is its desktop, and 1 and up are screens of their own beside it,
+    /// each a display the host makes (see `Welcome.extraScreens`). Said in the hello and the same for as
+    /// long as the connection lasts. (This app shows and shares the desktop only: the Rust host and
+    /// viewer are the ones with more.)
+    public var screen: UInt8
 
     public init(viewportWidth: UInt16, viewportHeight: UInt16, maxFPS: UInt8 = 60, maxBitrateKbps: UInt32 = 40_000,
                 prefer444: Bool = false, clientSideCursor: Bool = true, maxLongEdge: UInt16 = 0,
                 viewportScale: UInt8 = 0, display: RemoteDisplayChoice = .automatic,
-                systemAudio: Bool = true, idle: Bool = false) {
+                systemAudio: Bool = true, idle: Bool = false, screen: UInt8 = 0) {
         self.viewportWidth = viewportWidth
         self.viewportHeight = viewportHeight
         self.maxFPS = maxFPS
@@ -106,6 +111,7 @@ public struct VideoRequest: Equatable {
         self.display = display
         self.systemAudio = systemAudio
         self.idle = idle
+        self.screen = screen
     }
 
     // Fields are only ever added at the end. A reader stops where its own version ends, and takes the
@@ -115,6 +121,7 @@ public struct VideoRequest: Equatable {
         w.bool(prefer444); w.bool(clientSideCursor); w.u16(maxLongEdge)
         w.u8(viewportScale); w.u8(display.rawValue)
         w.bool(systemAudio); w.bool(idle)
+        w.u8(screen)
     }
     static func decode(from r: inout ByteReader) throws -> VideoRequest {
         var v = VideoRequest(viewportWidth: try r.u16(), viewportHeight: try r.u16(), maxFPS: try r.u8(), maxBitrateKbps: try r.u32(),
@@ -127,6 +134,9 @@ public struct VideoRequest: Equatable {
         if r.remaining >= 2 {
             v.systemAudio = try r.bool()
             v.idle = try r.bool()
+        }
+        if r.remaining >= 1 {
+            v.screen = try r.u8()
         }
         return v
     }
@@ -151,13 +161,18 @@ public struct Welcome: Equatable {
     public var sessionToken: Data
     public var hasVirtualCamera: Bool
     public var hasVirtualMic: Bool
-    public init(hostName: String, appVersion: String, udpPort: UInt16, sessionToken: Data, hasVirtualCamera: Bool, hasVirtualMic: Bool) {
+    /// How many screens beside its desktop the host will show (`VideoRequest.screen` 1 to this many).
+    /// 0 from one that has only its desktop, or is from before there were any.
+    public var extraScreens: UInt8
+    public init(hostName: String, appVersion: String, udpPort: UInt16, sessionToken: Data, hasVirtualCamera: Bool, hasVirtualMic: Bool,
+                extraScreens: UInt8 = 0) {
         self.hostName = hostName
         self.appVersion = appVersion
         self.udpPort = udpPort
         self.sessionToken = sessionToken
         self.hasVirtualCamera = hasVirtualCamera
         self.hasVirtualMic = hasVirtualMic
+        self.extraScreens = extraScreens
     }
 }
 
@@ -285,7 +300,7 @@ public enum ControlMessage: Equatable {
             w.u8(1); w.string(h.clientName); w.string(h.appVersion); h.video.encode(into: &w)
         case let .welcome(m):
             w.u8(2); w.string(m.hostName); w.string(m.appVersion); w.u16(m.udpPort); w.blob(m.sessionToken)
-            w.bool(m.hasVirtualCamera); w.bool(m.hasVirtualMic)
+            w.bool(m.hasVirtualCamera); w.bool(m.hasVirtualMic); w.u8(m.extraScreens)
         case let .reject(reason):
             w.u8(3); w.string(reason)
         case let .input(e):
@@ -325,8 +340,12 @@ public enum ControlMessage: Equatable {
         case 1:
             self = .hello(Hello(clientName: try r.string(), appVersion: try r.string(), video: try VideoRequest.decode(from: &r)))
         case 2:
-            self = .welcome(Welcome(hostName: try r.string(), appVersion: try r.string(), udpPort: try r.u16(), sessionToken: try r.blob(),
-                                    hasVirtualCamera: try r.bool(), hasVirtualMic: try r.bool()))
+            var welcome = Welcome(hostName: try r.string(), appVersion: try r.string(), udpPort: try r.u16(), sessionToken: try r.blob(),
+                                  hasVirtualCamera: try r.bool(), hasVirtualMic: try r.bool())
+            if r.remaining >= 1 {
+                welcome.extraScreens = try r.u8()
+            }
+            self = .welcome(welcome)
         case 3:
             self = .reject(reason: try r.string())
         case 4:

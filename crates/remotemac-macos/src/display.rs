@@ -6,7 +6,7 @@
 //! mutex held (`main_step`); the waits in between, and the caller's `will_switch`, happen on the
 //! calling thread with nothing held.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
@@ -21,8 +21,8 @@ use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{ClassType, MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFType, CGSize};
 use objc2_core_graphics::{
-    CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay,
-    CGConfigureDisplayWithDisplayMode, CGConfigureOption, CGDirectDisplayID, CGDisplayChangeSummaryFlags,
+    CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay, CGConfigureDisplayOrigin,
+    CGConfigureDisplayWithDisplayMode, CGDisplayBounds, CGConfigureOption, CGDirectDisplayID, CGDisplayChangeSummaryFlags,
     CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayIsMain,
     CGDisplayIsOnline, CGDisplayMirrorsDisplay, CGDisplayMode, CGDisplayModelNumber,
     CGDisplayRegisterReconfigurationCallback, CGDisplayVendorNumber, CGError, CGGetOnlineDisplayList, CGMainDisplayID,
@@ -52,6 +52,16 @@ const LINGER: Duration = Duration::from_secs(20);
 const REVIEW_DELAY: Duration = Duration::from_millis(1500);
 /// 'unkn': what a display with no monitor behind it reports.
 const UNKNOWN_VENDOR: u32 = 0x756E_6B6E;
+/// The serial number of the display made to be the desktop. A screen beside it has its number more.
+const DESKTOP_SERIAL: u32 = 1;
+/// The most screens beside its desktop a Mac is given.
+pub const MOST_EXTRA_SCREENS: u8 = remotemac_core::Welcome::MOST_EXTRA_SCREENS;
+/// What a screen beside the desktop is like until a viewer has opened it up and it can be made
+/// to fit: an ordinary monitor.
+const EXTRA_TO_BEGIN_WITH: Shape = Shape { points_wide: 1920, points_high: 1080, hi_dpi: false, refresh_rate: 60 };
+/// The session that is nobody's: what a desktop made for a screen beside it to stand next to
+/// is asked for in the name of.
+const NOBODY: u64 = 0;
 
 // MARK: The private classes
 
@@ -351,15 +361,17 @@ struct VirtualDisplay {
 }
 
 impl VirtualDisplay {
-    fn new(shape: Shape, main: MainThreadMarker) -> Option<Self> {
+    /// `serial`: which of the displays made here it is, for the system to know it by: where it
+    /// was put in the arrangement, and what was on it. 1 is the desktop's.
+    fn new(shape: Shape, serial: u32, main: MainThreadMarker) -> Option<Self> {
         if !virtual_displays_available() {
             return None;
         }
-        Self::of(Classes::find()?, shape, main)
+        Self::of(Classes::find()?, shape, serial, main)
     }
 
     /// A display made with these classes. (The system's, but for the tests' stand-ins.)
-    fn of(classes: Classes, shape: Shape, main: MainThreadMarker) -> Option<Self> {
+    fn of(classes: Classes, shape: Shape, serial: u32, main: MainThreadMarker) -> Option<Self> {
         if !is_ns_object(classes.display) {
             return None;
         }
@@ -383,7 +395,7 @@ impl VirtualDisplay {
             set_value(&descriptor, ns_string!("sizeInMillimeters"), &size);
             set_value(&descriptor, ns_string!("vendorID"), &NSNumber::new_u32(VENDOR_ID));
             set_value(&descriptor, ns_string!("productID"), &NSNumber::new_isize(1));
-            set_value(&descriptor, ns_string!("serialNum"), &NSNumber::new_isize(1));
+            set_value(&descriptor, ns_string!("serialNum"), &NSNumber::new_isize(serial as isize));
             let queue: &AnyObject = DispatchQueue::main().as_ref();
             set_value(&descriptor, ns_string!("queue"), queue);
             // SAFETY: the class is a subclass of NSObject (checked above) with an
@@ -506,8 +518,19 @@ pub struct HostDisplayManager {
     leaves_other_displays_alone: AtomicBool,
 }
 
+/// A screen beside this Mac's desktop: a display of its own, made for whoever looks at it.
+struct Extra {
+    display: VirtualDisplay,
+    /// Sessions being shown it. (One at a time, but the one leaving and the one arriving overlap.)
+    users: HashSet<u64>,
+    /// The number of the linger that is to remove it, while one is waiting.
+    removal: Option<u64>,
+}
+
 struct State {
     display: Option<VirtualDisplay>,
+    /// The screens beside the desktop, by their numbers (1 and up).
+    extras: BTreeMap<u8, Extra>,
     /// Sessions being shown the display. (One at a time, but the one leaving and the one arriving overlap.)
     users: HashSet<u64>,
     mirrored: Vec<CGDirectDisplayID>,
@@ -523,9 +546,13 @@ struct State {
 }
 
 impl State {
-    /// The display made here, if it is still the one with this ID.
+    /// The display made here, if it is still the one with this ID: the desktop's, or a
+    /// screen's beside it.
     fn made(&self, id: CGDirectDisplayID) -> Option<&VirtualDisplay> {
-        self.display.as_ref().filter(|display| display.display_id == id)
+        self.display
+            .as_ref()
+            .filter(|display| display.display_id == id)
+            .or_else(|| self.extras.values().map(|extra| &extra.display).find(|display| display.display_id == id))
     }
 
     fn next_timer(&mut self) -> u64 {
@@ -548,6 +575,7 @@ impl HostDisplayManager {
         SHARED.get_or_init(|| HostDisplayManager {
             state: Mutex::new(State {
                 display: None,
+                extras: BTreeMap::new(),
                 users: HashSet::new(),
                 mirrored: Vec::new(),
                 removal: None,
@@ -676,15 +704,161 @@ impl HostDisplayManager {
         {
             let mut state = self.state();
             state.sharing = on;
-            if on || !state.users.is_empty() || state.display.is_none() {
+            let nothing_idle = (state.display.is_none() || !state.users.is_empty()) && state.extras.values().all(|extra| !extra.users.is_empty());
+            if on || nothing_idle {
                 return;
             }
         }
         main_step(|state, main| {
+            remove_idle_extras(state);
             if state.users.is_empty() {
                 remove_now(state, main);
             }
         });
+    }
+
+    // MARK: Screens beside the desktop
+
+    /// How many screens beside its desktop this Mac can be given.
+    pub fn extra_screens() -> u8 {
+        if virtual_displays_available() { MOST_EXTRA_SCREENS } else { 0 }
+    }
+
+    /// The display that is this Mac's screen `number` beside its desktop (1 and up), for
+    /// `session` to be shown: made if it is not there yet, and given the shape that fits
+    /// `fit`, the request of a viewer that has it opened up. With no such request (a viewer
+    /// that is only watching says nothing of the room it would have) it stays the shape it
+    /// is, or starts out an ordinary monitor's. `None`: it could not be made.
+    ///
+    /// It is a display like one plugged in: to the right of the desktop and of the screens
+    /// with lower numbers, with a desktop picture and nothing else on it until a window is
+    /// moved there. The desktop itself is left as it is, whichever display it is on. Only a
+    /// Mac with no monitor is given one first if it has none made yet: the system's stand-in
+    /// goes when a display appears, and every window would land on the screen that was
+    /// meant to be beside them.
+    ///
+    /// Takes a moment, as `prepare` does: not for the main thread.
+    pub fn prepare_extra(&self, number: u8, fit: Option<&VideoRequest>, session: u64) -> Option<u32> {
+        if number == 0 || number > MOST_EXTRA_SCREENS {
+            return None;
+        }
+        let began = Instant::now();
+        let fit = fit.and_then(Shape::fitting);
+        enum Step {
+            Keep(CGDirectDisplayID),
+            Reshaping(CGDirectDisplayID, Shape),
+            /// With a desktop to make first, for a Mac that has no monitor and none made.
+            Make { desktop_first: bool },
+        }
+        let step = main_step(move |state, main| {
+            let Some(extra) = state.extras.get_mut(&number) else {
+                let headless = !host_has_own_monitor(&other_displays(state));
+                return Step::Make { desktop_first: headless && state.display.is_none() };
+            };
+            extra.removal = None;
+            extra.users.insert(session);
+            let id = extra.display.display_id;
+            match fit {
+                Some(shape) if shape != extra.display.shape => {
+                    if extra.display.apply(shape, main) {
+                        Step::Reshaping(id, shape)
+                    } else {
+                        error!("display: could not change screen {number} to {shape:?}; it stays as it is");
+                        Step::Keep(id)
+                    }
+                }
+                _ => Step::Keep(id),
+            }
+        });
+        match step {
+            Step::Keep(id) => Some(id),
+            Step::Reshaping(id, shape) => {
+                settle(id);
+                main_step(move |state, _| {
+                    if state.made(id).is_some_and(|display| display.has_wanted_size()) {
+                        info!("display: screen {number} is now {} ({:.0} ms)", describe(id), milliseconds_since(began));
+                    } else {
+                        // Still its screen, and still shown: the stream is scaled to the window as for any other.
+                        error!("display: asked for {shape:?} for screen {number}, got {}", describe(id));
+                    }
+                    arrange_extras(state);
+                });
+                Some(id)
+            }
+            Step::Make { desktop_first } => {
+                if desktop_first {
+                    // As for a viewer of the desktop that asks for one made to fit, and then
+                    // leaves: a Mac with no monitor keeps it for as long as it is shared.
+                    let mut request = VideoRequest::new(3840, 2160);
+                    request.viewport_scale = 2;
+                    request.display = RemoteDisplayChoice::Matched;
+                    self.prepare(&request, NOBODY, &mut || {});
+                    self.release(NOBODY);
+                }
+                let shape = fit.unwrap_or(EXTRA_TO_BEGIN_WITH);
+                let id = main_step(move |state, main| {
+                    // (Made meanwhile for another session: that one is it.)
+                    if let Some(extra) = state.extras.get_mut(&number) {
+                        extra.users.insert(session);
+                        return Some(extra.display.display_id);
+                    }
+                    let Some(fresh) = VirtualDisplay::new(shape, DESKTOP_SERIAL + u32::from(number), main) else {
+                        error!("display: could not make screen {number}");
+                        return None;
+                    };
+                    let id = fresh.display_id;
+                    state.extras.insert(number, Extra { display: fresh, users: HashSet::from([session]), removal: None });
+                    watch_for_monitors(state, main);
+                    Some(id)
+                })?;
+                settle(id);
+                main_step(move |state, _| {
+                    arrange_extras(state);
+                    info!("display: made screen {number}, {} ({:.0} ms)", describe(id), milliseconds_since(began));
+                });
+                Some(id)
+            }
+        }
+    }
+
+    /// `session` is no longer shown screen `number`. The screen stays for the next one, with
+    /// what is on it, for as long as this Mac is shared and has no monitor of its own; on one
+    /// that has, where it is a screen nobody can see, it goes after a while (`LINGER`).
+    pub fn release_extra(&self, number: u8, session: u64) {
+        {
+            let mut state = self.state();
+            let Some(extra) = state.extras.get_mut(&number) else { return };
+            extra.users.remove(&session);
+            if !extra.users.is_empty() {
+                return;
+            }
+        }
+        main_step(move |state, _| {
+            let sharing = state.sharing;
+            let has_monitor = host_has_own_monitor(&other_displays(state));
+            let timer = state.next_timer();
+            let Some(extra) = state.extras.get_mut(&number) else { return };
+            if !extra.users.is_empty() {
+                return;
+            }
+            if !sharing {
+                state.extras.remove(&number);
+                info!("display: removed screen {number}");
+            } else if has_monitor && extra.removal.is_none() {
+                extra.removal = Some(timer);
+                later_on_main(LINGER, move |state, _| {
+                    if state.extras.get(&number).is_some_and(|extra| extra.removal == Some(timer) && extra.users.is_empty()) {
+                        state.extras.remove(&number);
+                        info!("display: removed screen {number}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// The display that is screen `number` beside the desktop now, if it is made (0 if not).
+    pub fn extra_id(&self, number: u8) -> u32 {
+        self.state().extras.get(&number).map_or(0, |extra| extra.display.display_id)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -740,9 +914,82 @@ fn set_current(state: &mut State, display: Option<VirtualDisplay>, _main: MainTh
     CURRENT_ID.store(id, Ordering::SeqCst);
 }
 
+/// The displays that are this Mac's own: all but the ones made here, the desktop's and the
+/// screens' beside it.
 fn other_displays(state: &State) -> Vec<CGDirectDisplayID> {
     let made = state.display.as_ref().map(|display| display.display_id);
-    online_displays().into_iter().filter(|&id| Some(id) != made).collect()
+    let extras: Vec<CGDirectDisplayID> = state.extras.values().map(|extra| extra.display.display_id).collect();
+    online_displays().into_iter().filter(|&id| Some(id) != made && !extras.contains(&id)).collect()
+}
+
+/// Take away the screens beside the desktop that nobody is being shown. (Each goes with its
+/// object: the system moves what was on it to a display that is left.)
+fn remove_idle_extras(state: &mut State) {
+    let before = state.extras.len();
+    state.extras.retain(|_, extra| !extra.users.is_empty());
+    if state.extras.len() != before {
+        info!("display: removed {} screen(s) beside the desktop", before - state.extras.len());
+    }
+}
+
+/// Where each screen beside the desktop goes, left edge and top: in a row to the right of
+/// everything else, in the order of their numbers, tops level with the desktop's. `others`:
+/// the left edge, top and width of each display that is not one of them (the desktop first).
+/// `extras`: the width of each, in the order of their numbers.
+fn extra_origins(others: &[(i32, i32, i32)], extras: &[i32]) -> Vec<(i32, i32)> {
+    let top = others.first().map_or(0, |&(_, top, _)| top);
+    let mut left = others.iter().map(|&(left, _, wide)| left + wide).max().unwrap_or(0);
+    extras
+        .iter()
+        .map(|&wide| {
+            let origin = (left, top);
+            left += wide;
+            origin
+        })
+        .collect()
+}
+
+/// Put the screens beside the desktop where `extra_origins` says. Nothing else is moved.
+fn arrange_extras(state: &mut State) {
+    let extras: Vec<CGDirectDisplayID> =
+        state.extras.values().map(|extra| extra.display.display_id).filter(|&id| CGDisplayIsOnline(id)).collect();
+    if extras.is_empty() {
+        return;
+    }
+    let edges = |id: CGDirectDisplayID| {
+        let bounds = CGDisplayBounds(id);
+        (bounds.origin.x as i32, bounds.origin.y as i32, bounds.size.width as i32)
+    };
+    let main = CGMainDisplayID();
+    // (A display that mirrors another is where that one is, and takes no room of its own.)
+    let mut others: Vec<CGDirectDisplayID> = online_displays()
+        .into_iter()
+        .filter(|id| !extras.contains(id) && (*id == main || CGDisplayMirrorsDisplay(*id) == kCGNullDirectDisplay))
+        .collect();
+    // The desktop first: the screens' tops are level with its.
+    others.sort_by_key(|&id| id != main);
+    let others: Vec<(i32, i32, i32)> = others.into_iter().map(edges).collect();
+    let widths: Vec<i32> = extras.iter().map(|&id| edges(id).2).collect();
+    let origins = extra_origins(&others, &widths);
+    if extras.iter().zip(&origins).all(|(&id, &(left, top))| (edges(id).0, edges(id).1) == (left, top)) {
+        return;
+    }
+    let mut config: CGDisplayConfigRef = ptr::null_mut();
+    // SAFETY: `config` is a place for the configuration begun here; it is used only if one was
+    // begun, and completed (which ends it) once.
+    let done = unsafe {
+        if CGBeginDisplayConfiguration(&mut config) != CGError::Success {
+            return;
+        }
+        for (&id, &(left, top)) in extras.iter().zip(&origins) {
+            CGConfigureDisplayOrigin(config, id, left, top);
+        }
+        // For this app only: the arrangement is the user's again the moment the app goes away, however it goes.
+        CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly) == CGError::Success
+    };
+    if !done {
+        error!("display: could not put the screens beside the desktop in their places");
+    }
 }
 
 // MARK: Sessions
@@ -803,7 +1050,7 @@ fn begin(state: &mut State, request: &VideoRequest, session: u64, main: MainThre
 /// The rest of `prepare` when there is no display yet (and `will_switch` has been called).
 fn make(shape: Shape, session: u64, began: Instant) -> Option<CGDirectDisplayID> {
     let id = main_step(move |state, main| {
-        let Some(fresh) = VirtualDisplay::new(shape, main) else {
+        let Some(fresh) = VirtualDisplay::new(shape, DESKTOP_SERIAL, main) else {
             error!("display: could not make a display for the viewer; showing this Mac's own");
             return None;
         };
@@ -1019,7 +1266,14 @@ unsafe extern "C-unwind" fn displays_reconfigured(
 }
 
 fn displays_changed(state: &mut State) {
-    if state.display.is_none() || !state.users.is_empty() || state.removal.is_some() {
+    // Wherever the desktop is now, the screens beside it are beside it.
+    arrange_extras(state);
+    /// Whether something made here is kept with nobody being shown it.
+    fn something_idle(state: &State) -> bool {
+        (state.display.is_some() && state.users.is_empty() && state.removal.is_none())
+            || state.extras.values().any(|extra| extra.users.is_empty() && extra.removal.is_none())
+    }
+    if !something_idle(state) {
         return;
     }
     // (A look still waiting from an earlier change is called off: this one's number replaces its.)
@@ -1027,10 +1281,7 @@ fn displays_changed(state: &mut State) {
     state.review = Some(number);
     // Let the arrangement settle first.
     later_on_main(REVIEW_DELAY, move |state, main| {
-        if state.review != Some(number) {
-            return;
-        }
-        if state.display.is_none() || !state.users.is_empty() || state.removal.is_some() {
+        if state.review != Some(number) || !something_idle(state) {
             return;
         }
         let others = other_displays(state);
@@ -1038,7 +1289,10 @@ fn displays_changed(state: &mut State) {
             return;
         }
         info!("display: this Mac has a monitor now ({})", describe_all(&others));
-        remove_now(state, main);
+        state.extras.retain(|_, extra| !(extra.users.is_empty() && extra.removal.is_none()));
+        if state.display.is_some() && state.users.is_empty() && state.removal.is_none() {
+            remove_now(state, main);
+        }
     });
 }
 
@@ -1078,6 +1332,31 @@ mod tests {
         assert_eq!(LINGER, Duration::from_secs(20));
         assert_eq!(REVIEW_DELAY, Duration::from_secs_f64(1.5));
         assert_eq!(DISPLAY_NAME, "RemoteMac Display");
+    }
+
+    #[test]
+    fn screens_beside_the_desktop_go_in_a_row_to_its_right() {
+        // A desktop of 1512 points: the first screen starts where it ends, the next where
+        // that one does.
+        assert_eq!(extra_origins(&[(0, 0, 1512)], &[1920, 1280]), vec![(1512, 0), (3432, 0)]);
+        // A Mac with a monitor to the left of its desktop and one above and to the right: the
+        // screens go past the rightmost, level with the desktop.
+        assert_eq!(extra_origins(&[(0, 0, 1512), (-2560, 0, 2560), (1512, -400, 1920)], &[1920]), vec![(3432, 0)]);
+        // Nothing else there (the screen is all this Mac has): it is the desktop's place.
+        assert_eq!(extra_origins(&[], &[1920, 1920]), vec![(0, 0), (1920, 0)]);
+        assert_eq!(extra_origins(&[(0, 0, 1512)], &[]), vec![]);
+    }
+
+    #[test]
+    fn a_screen_beside_the_desktop_is_one_of_the_few_there_can_be() {
+        assert_eq!(MOST_EXTRA_SCREENS, 3);
+        assert!(can_hold(EXTRA_TO_BEGIN_WITH));
+        let manager = HostDisplayManager::shared();
+        // The desktop is not a screen beside itself, and there are no more than the most.
+        // (Neither gets as far as the main thread, which no test runs.)
+        assert_eq!(manager.prepare_extra(0, None, 1), None);
+        assert_eq!(manager.prepare_extra(MOST_EXTRA_SCREENS + 1, None, 1), None);
+        assert_eq!(manager.extra_id(1), 0);
     }
 
     #[test]
@@ -1266,6 +1545,7 @@ mod tests {
     fn a_timer_is_called_off_by_taking_its_number_away() {
         let mut state = State {
             display: None,
+            extras: BTreeMap::new(),
             users: HashSet::new(),
             mirrored: Vec::new(),
             removal: None,
@@ -1464,7 +1744,7 @@ mod tests {
 
         // Made, with its ID read back from it.
         STAND_IN_ID.store(4242, Ordering::SeqCst);
-        let mut display = VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).expect("a display");
+        let mut display = VirtualDisplay::of(classes, shape(1440, 900, true, 120), DESKTOP_SERIAL, main).expect("a display");
         assert_eq!(sent(), all(&[&descriptor, &sharp_and_fast]));
         assert_eq!(display.display_id, 4242);
         assert_eq!(display.shape, shape(1440, 900, true, 120));
@@ -1495,15 +1775,15 @@ mod tests {
 
         // A display whose settings are refused is not kept, nor one that comes up without an ID.
         STAND_IN_APPLIES.store(false, Ordering::SeqCst);
-        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).is_none());
+        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), DESKTOP_SERIAL, main).is_none());
         assert_eq!(sent(), all(&[&descriptor, &sharp_and_fast, &["display gone"]]));
         STAND_IN_APPLIES.store(true, Ordering::SeqCst);
         STAND_IN_ID.store(0, Ordering::SeqCst);
-        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), main).is_none());
+        assert!(VirtualDisplay::of(classes, shape(1440, 900, true, 120), DESKTOP_SERIAL, main).is_none());
         assert_eq!(sent(), all(&[&descriptor, &["display gone"]]));
         // Nor one of a shape that cannot be held (the Swift, too, makes it first and then finds out).
         STAND_IN_ID.store(4242, Ordering::SeqCst);
-        assert!(VirtualDisplay::of(classes, shape(300, 200, false, 60), main).is_none());
+        assert!(VirtualDisplay::of(classes, shape(300, 200, false, 60), DESKTOP_SERIAL, main).is_none());
         let mut small = descriptor;
         small[3] = "descriptor sizeInMillimeters 69.273 x 46.182";
         assert_eq!(sent(), all(&[&small, &["display gone"]]));

@@ -102,7 +102,7 @@ pub enum Reason {
     /// It was closed here.
     Local,
     WrongKey,
-    /// Another viewer connected to that Mac: it shows one at a time.
+    /// Another viewer connected to that screen of that Mac: each shows one at a time.
     Replaced,
     /// The remote Mac ended it, in its words.
     Host(String),
@@ -154,8 +154,9 @@ pub struct Stats {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     State(State),
-    /// The remote Mac has said who it is and what it has.
-    Host { name: String, has_camera: bool, has_microphone: bool },
+    /// The remote Mac has said who it is and what it has. `extra_screens`: how many screens
+    /// beside its desktop it shows (see [`Viewer::connect_screen`]).
+    Host { name: String, has_camera: bool, has_microphone: bool, extra_screens: u8 },
     /// The size of the picture being streamed (pixels) and of the remote display (points).
     StreamSize { width: u16, height: u16, display_width: u16, display_height: u16 },
     /// An app on the remote Mac has opened (or closed) the camera or microphone it is offered.
@@ -341,6 +342,9 @@ pub(crate) struct Inner {
     uplink: Mutex<UplinkState>,
     clipboard: ClipboardSync,
     clipboard_running: AtomicBool,
+    /// The session the clipboard was last offered to: the one in front, once it has what was
+    /// copied here before it came to the front. 0: none.
+    clipboard_front: AtomicU64,
     activity: Mutex<Option<Activity>>,
 }
 
@@ -398,6 +402,7 @@ impl Viewer {
                 uplink: Mutex::new(UplinkState::default()),
                 clipboard: ClipboardSync::new(),
                 clipboard_running: AtomicBool::new(false),
+                clipboard_front: AtomicU64::new(0),
                 activity: Mutex::new(None),
             }
         });
@@ -447,10 +452,21 @@ impl Viewer {
     /// Connect to a Mac. Its picture is a tile, hidden until it is given a place. The session
     /// reconnects by itself if the connection is lost, until it is closed.
     pub fn connect(&self, target: Target, access_key: &str) -> SessionId {
+        self.connect_screen(target, access_key, 0)
+    }
+
+    /// Connect to one of a Mac's screens: 0 is its desktop, what [`connect`](Self::connect)
+    /// shows, and 1 and up are screens of their own beside it, each a display the Mac makes
+    /// for the purpose, as if another monitor had been plugged in to the right of the last.
+    /// A screen is a session like any other, with a picture of its own, and a Mac may be
+    /// connected to once for each: what is typed and clicked goes to the one opened up, and
+    /// lands on that screen. How many a Mac shows it says when connected to
+    /// ([`Event::Host`]); asking for one it hasn't ends the session with why.
+    pub fn connect_screen(&self, target: Target, access_key: &str, screen: u8) -> SessionId {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (inner, key) = (self.inner.clone(), access_key.to_string());
         let session = on_main_sync(move || {
-            let session = Session::new(id, target, key, &inner);
+            let session = Session::new(id, target, key, screen, &inner);
             let handlers = {
                 let (input, viewport, minimize) = (session.clone(), session.clone(), Arc::downgrade(&inner));
                 ScreenHandlers {
@@ -706,7 +722,23 @@ impl Inner {
         } else if !share && self.clipboard_running.swap(false, Ordering::AcqRel) {
             self.clipboard.stop();
         }
+        // A Mac that has only now come to the front (or come back to life there) has none of
+        // what was copied here before it did, which is as likely as anything to be what is
+        // about to be pasted into it.
+        let offered_to = front.as_ref().filter(|_| share).map_or(0, |session| session.id());
+        if self.clipboard_front.swap(offered_to, Ordering::AcqRel) != offered_to && offered_to != 0 {
+            self.clipboard.offer();
+        }
         self.update_engine();
+    }
+
+    /// A key or a click is about to go to a session's Mac: if that Mac shares this one's
+    /// clipboard, what was copied here since the last look goes first, so that a paste there
+    /// has it however soon after the copy it is typed. Main thread (anywhere else, nothing).
+    pub(crate) fn clipboard_before_input(&self, to: u64) {
+        if is_main_thread() && self.clipboard_running.load(Ordering::Acquire) && self.is_front(to) {
+            self.clipboard.look_now();
+        }
     }
 
     /// Text copied on a remote Mac: taken if that Mac is the one in front.

@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -18,6 +19,12 @@ const POLL_INTERVAL: f64 = 0.4;
 /// Text of this many bytes of UTF-8 or more is not sent.
 const TEXT_LIMIT: usize = 1_000_000;
 
+/// For this long after text crossed between the two Macs, the same text turning up on this
+/// one's clipboard again is taken for an echo of it (a clipboard manager rewriting what it
+/// was handed, an app that writes a copy twice) and not sent. After that it is a copy like
+/// any other: the other Mac's clipboard may have moved on since, to something it never said.
+const ECHO_WINDOW: Duration = Duration::from_secs(2);
+
 /// Plain-text clipboard sync between the two Macs.
 pub struct ClipboardSync {
     state: Arc<Mutex<State>>,
@@ -26,8 +33,12 @@ pub struct ClipboardSync {
 struct State {
     timer: Option<Retained<NSTimer>>,
     change_count: isize,
-    last_applied: Option<String>,
-    last_sent: Option<String>,
+    /// The text the two clipboards last had in common, and since when: what was last sent or
+    /// last taken, whichever came later. One thing, not one for each direction: text sent a
+    /// while ago says nothing about the other Mac's clipboard once it has sent text of its own.
+    agreed: Option<(String, Instant)>,
+    /// Who is told of text copied here, while the clipboard is being watched.
+    on_local_copy: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// A pasteboard of this name in place of the Mac's clipboard.
     name: Option<String>,
 }
@@ -48,7 +59,7 @@ impl ClipboardSync {
     /// its end: `-[NSPasteboard releaseGlobally]`.)
     pub fn on(name: Option<&str>) -> Self {
         let change_count = autoreleasepool(|_| board(name).changeCount());
-        Self { state: Arc::new(Mutex::new(State { timer: None, change_count, last_applied: None, last_sent: None, name: name.map(String::from) })) }
+        Self { state: Arc::new(Mutex::new(State { timer: None, change_count, agreed: None, on_local_copy: None, name: name.map(String::from) })) }
     }
 
     /// From here on, the pasteboard of this name (or, with none, the clipboard). What was on
@@ -59,33 +70,30 @@ impl ClipboardSync {
         if state.name.as_deref() != name {
             state.name = name.map(String::from);
             state.change_count = change_count;
-            state.last_applied = None;
-            state.last_sent = None;
+            state.agreed = None;
         }
     }
 
     /// Start watching the clipboard. `on_local_copy` is called (on the main thread) with text
     /// copied on this Mac — not with what [`apply`](Self::apply) put there. May be called from
     /// any thread.
-    pub fn start(&self, on_local_copy: impl Fn(String) + Send + 'static) {
+    pub fn start(&self, on_local_copy: impl Fn(String) + Send + Sync + 'static) {
         let state = Arc::clone(&self.state);
         on_main(move || {
             stop_timer(&state);
             let name = lock(&state).name.clone();
-            lock(&state).change_count = board(name.as_deref()).changeCount();
+            {
+                let mut state = lock(&state);
+                state.change_count = board(name.as_deref()).changeCount();
+                state.on_local_copy = Some(Arc::new(on_local_copy));
+            }
             // The timer does not keep the state alive: once the `ClipboardSync` is gone it has
             // nothing to do.
             let weak = Arc::downgrade(&state);
             let block = RcBlock::new(move |_: NonNull<NSTimer>| {
                 let Some(state) = weak.upgrade() else { return };
                 // The run loop called: a panic must not unwind into it.
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let name = lock(&state).name.clone();
-                    if let Some(text) = copied_text(&board(name.as_deref()), &state) {
-                        on_local_copy(text);
-                    }
-                }));
-                if outcome.is_err() {
+                if catch_unwind(AssertUnwindSafe(|| look(&state))).is_err() {
                     remotemac_core::error!("clipboard: looking at what was copied panicked");
                 }
             });
@@ -104,13 +112,54 @@ impl ClipboardSync {
         on_main(move || stop_timer(&state));
     }
 
+    /// Look at the clipboard now, not at the timer's next turn: whoever is about to send the
+    /// other Mac a key or a click calls this first, so that a paste there has what was copied
+    /// here a moment ago. Does nothing unless the clipboard is being watched. Main thread.
+    pub fn look_now(&self) {
+        look(&self.state);
+    }
+
+    /// The same from any thread, soon: for when something has just been done on this Mac
+    /// that may have copied (a ⌘C typed from the other one).
+    pub fn look_soon(&self) {
+        let state = Arc::clone(&self.state);
+        on_main(move || look(&state));
+    }
+
+    /// Tell of the text that is on the clipboard already, as if it had just been copied: for a
+    /// Mac that has only now come to share this clipboard, and has none of what was copied
+    /// here before it did. Does nothing unless the clipboard is being watched ([`start`]
+    /// first), or it holds no text that may be sent. May be called from any thread.
+    ///
+    /// [`start`]: Self::start
+    pub fn offer(&self) {
+        let state = Arc::clone(&self.state);
+        on_main(move || {
+            let (name, on_local_copy) = {
+                let state = lock(&state);
+                (state.name.clone(), state.on_local_copy.clone())
+            };
+            let Some(on_local_copy) = on_local_copy else { return };
+            if let Some(text) = text_to_offer(&board(name.as_deref()), &state) {
+                on_local_copy(text);
+            }
+        });
+    }
+
     /// Put text copied on the other Mac on this one's clipboard. May be called from any thread.
     pub fn apply(&self, text: &str) {
+        self.apply_then(text, || {});
+    }
+
+    /// The same, and `then` (on the main thread) once it is there: whatever has to come after
+    /// it, such as the keys of a paste that followed it here.
+    pub fn apply_then(&self, text: &str, then: impl FnOnce() + Send + 'static) {
         let state = Arc::clone(&self.state);
         let text = text.to_owned();
         on_main(move || {
             let name = lock(&state).name.clone();
             put(&board(name.as_deref()), &state, text);
+            then();
         });
     }
 }
@@ -134,9 +183,26 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 /// Main thread.
 fn stop_timer(state: &Mutex<State>) {
-    let timer = lock(state).timer.take();
+    let (timer, _on_local_copy) = {
+        let mut state = lock(state);
+        (state.timer.take(), state.on_local_copy.take())
+    };
     if let Some(timer) = timer {
         timer.invalidate();
+    }
+}
+
+/// What the timer does, and whoever can't wait for it: tells of text copied here since the
+/// last look. Main thread.
+fn look(state: &Mutex<State>) {
+    let (name, on_local_copy) = {
+        let state = lock(state);
+        (state.name.clone(), state.on_local_copy.clone())
+    };
+    // Not being watched: what is copied meanwhile is not this Mac's to send.
+    let Some(on_local_copy) = on_local_copy else { return };
+    if let Some(text) = copied_text(&board(name.as_deref()), state) {
+        on_local_copy(text);
     }
 }
 
@@ -166,25 +232,41 @@ fn copied_text(pasteboard: &NSPasteboard, state: &Mutex<State>) -> Option<String
     }
     let text = text_on(pasteboard)?;
     let mut state = lock(state);
-    // Skip what the other side just gave us (and what we already sent) so the two ends never ping-pong.
+    // Skip what has only just crossed, in either direction, so the two ends never ping-pong.
     // (Text too long to send is ruled out first: comparing it would be work for nothing.)
-    if text.len() >= TEXT_LIMIT
-        || state.last_applied.as_deref().is_some_and(|applied| same_text(&text, applied))
-        || state.last_sent.as_deref().is_some_and(|sent| same_text(&text, sent))
-    {
+    if text.len() >= TEXT_LIMIT || is_echo(&state, &text) {
         return None;
     }
-    state.last_sent = Some(text.clone());
+    state.agreed = Some((text.clone(), Instant::now()));
+    Some(text)
+}
+
+/// Whether `text` is what the two clipboards came to share a moment ago.
+fn is_echo(state: &State, text: &str) -> bool {
+    state.agreed.as_ref().is_some_and(|(agreed, since)| since.elapsed() < ECHO_WINDOW && same_text(text, agreed))
+}
+
+/// What [`ClipboardSync::offer`] tells of: the text on the pasteboard, whenever it was copied,
+/// unless it is what has only just crossed. From here on it is what the two have in common.
+fn text_to_offer(pasteboard: &NSPasteboard, state: &Mutex<State>) -> Option<String> {
+    let count = pasteboard.changeCount();
+    let text = text_on(pasteboard);
+    let mut state = lock(state);
+    state.change_count = count;
+    let text = text.filter(|text| text.len() < TEXT_LIMIT && !is_echo(&state, text))?;
+    state.agreed = Some((text.clone(), Instant::now()));
     Some(text)
 }
 
 /// Put text that was copied on the other Mac on a pasteboard, unless it is there already.
 fn put(pasteboard: &NSPasteboard, state: &Mutex<State>, text: String) {
     if text_on(pasteboard).is_some_and(|current| same_text(&text, &current)) {
+        // Both have it, however it got here.
+        lock(state).agreed = Some((text, Instant::now()));
         return;
     }
     let ns_text = NSString::from_str(&text);
-    lock(state).last_applied = Some(text);
+    lock(state).agreed = Some((text, Instant::now()));
     pasteboard.clearContents();
     // SAFETY: a constant of AppKit's, there for as long as the process is.
     pasteboard.setString_forType(&ns_text, unsafe { NSPasteboardTypeString });
@@ -223,11 +305,27 @@ mod tests {
             let state = Mutex::new(State {
                 timer: None,
                 change_count: pasteboard.changeCount(),
-                last_applied: None,
-                last_sent: None,
+                agreed: None,
+                on_local_copy: None,
                 name: None,
             });
             Self { pasteboard, state }
+        }
+
+        /// What the two clipboards are taken to have in common.
+        fn agreed(&self) -> Option<String> {
+            lock(&self.state).agreed.as_ref().map(|(text, _)| text.clone())
+        }
+
+        /// Time passes: what crossed last did so long enough ago to be no echo.
+        fn later(&self) {
+            if let Some((_, since)) = lock(&self.state).agreed.as_mut() {
+                *since -= ECHO_WINDOW;
+            }
+        }
+
+        fn offer(&self) -> Option<String> {
+            text_to_offer(&self.pasteboard, &self.state)
         }
 
         /// What copying text on this Mac does.
@@ -281,11 +379,11 @@ mod tests {
 
         // Told to keep the same one, nothing is forgotten; told another, everything is.
         sync.keep(Some(&name));
-        assert_eq!(lock(&sync.state).last_applied.as_deref(), Some("copied there"));
+        assert_eq!(lock(&sync.state).agreed.as_ref().map(|(text, _)| text.as_str()), Some("copied there"));
         let other = format!("{name}-other");
         sync.keep(Some(&other));
         assert_eq!(lock(&sync.state).name.as_deref(), Some(other.as_str()));
-        assert_eq!(lock(&sync.state).last_applied, None);
+        assert!(lock(&sync.state).agreed.is_none());
 
         // None of it touched the Mac's own clipboard. (Someone copying at this very moment
         // would: the count is all that is looked at.)
@@ -342,7 +440,7 @@ mod tests {
         let count = scratch.pasteboard.changeCount();
         scratch.apply("from this Mac");
         assert_eq!(scratch.pasteboard.changeCount(), count);
-        assert_eq!(lock(&scratch.state).last_applied.as_deref(), Some("from the other Mac"));
+        assert_eq!(scratch.agreed().as_deref(), Some("from this Mac"));
         assert_eq!(scratch.poll(), None);
 
         // Text applied over a copy that was never looked at: only the applied text is known.
@@ -370,7 +468,101 @@ mod tests {
         // Bytes count, not characters.
         scratch.copy(&"é".repeat(TEXT_LIMIT / 2));
         assert_eq!(scratch.poll(), None);
-        assert_eq!(lock(&scratch.state).last_sent.as_deref(), Some(just_fits.as_str()));
+        assert_eq!(scratch.agreed().as_deref(), Some(just_fits.as_str()));
+    }
+
+    #[test]
+    fn text_copied_again_is_sent_again_once_the_other_clipboard_has_moved_on() {
+        // Copied here and sent; then the other Mac copies something of its own, which is
+        // taken; then the first text is copied here again. The other Mac no longer has it.
+        let scratch = Scratch::new();
+        scratch.copy("fn main() {}");
+        assert_eq!(scratch.poll().as_deref(), Some("fn main() {}"));
+        scratch.apply("from the other Mac");
+        scratch.copy("fn main() {}");
+        assert_eq!(scratch.poll().as_deref(), Some("fn main() {}"));
+
+        // And the other way about: text taken from the other Mac, a copy made here and sent,
+        // then that first text copied here by hand.
+        let scratch = Scratch::new();
+        scratch.apply("theirs");
+        scratch.copy("mine");
+        assert_eq!(scratch.poll().as_deref(), Some("mine"));
+        scratch.copy("theirs");
+        assert_eq!(scratch.poll().as_deref(), Some("theirs"));
+
+        // The same text again while it is all that has crossed: an echo for a moment (an app
+        // that writes its copy twice), a copy like any other after that, since the other
+        // Mac's clipboard may hold something by now that it never sent (a picture, a file).
+        let scratch = Scratch::new();
+        scratch.copy("again");
+        assert_eq!(scratch.poll().as_deref(), Some("again"));
+        scratch.copy("again");
+        assert_eq!(scratch.poll(), None);
+        scratch.later();
+        scratch.copy("again");
+        assert_eq!(scratch.poll().as_deref(), Some("again"));
+        // What was taken is no different.
+        scratch.apply("taken");
+        scratch.copy("taken");
+        assert_eq!(scratch.poll(), None);
+        scratch.later();
+        scratch.copy("taken");
+        assert_eq!(scratch.poll().as_deref(), Some("taken"));
+    }
+
+    #[test]
+    fn what_was_copied_before_the_other_mac_was_there_can_be_offered() {
+        // Copied before anyone was watching: no look reports it...
+        let scratch = Scratch::new();
+        scratch.copy("copied first");
+        lock(&scratch.state).change_count = scratch.pasteboard.changeCount();
+        assert_eq!(scratch.poll(), None);
+        // ...but it is what a Mac that has just come gets, once.
+        assert_eq!(scratch.offer().as_deref(), Some("copied first"));
+        assert_eq!(scratch.poll(), None);
+        assert_eq!(scratch.offer(), None);
+        // The next Mac to come gets it too.
+        scratch.later();
+        assert_eq!(scratch.offer().as_deref(), Some("copied first"));
+
+        // A copy nobody has looked at yet is offered once, not offered and then reported.
+        scratch.copy("copied next");
+        assert_eq!(scratch.offer().as_deref(), Some("copied next"));
+        assert_eq!(scratch.poll(), None);
+
+        // What the other Mac has just sent is not offered back to it, nor is what isn't text
+        // or is too long.
+        scratch.apply("theirs");
+        assert_eq!(scratch.offer(), None);
+        scratch.pasteboard.clearContents();
+        assert_eq!(scratch.offer(), None);
+        scratch.copy(&"b".repeat(TEXT_LIMIT));
+        assert_eq!(scratch.offer(), None);
+        assert_eq!(scratch.agreed().as_deref(), Some("theirs"));
+    }
+
+    #[test]
+    fn a_look_tells_whoever_is_watching_and_nobody_once_it_stops() {
+        let scratch = Scratch::new();
+        // A look finds its pasteboard by name: this one's, never the clipboard's.
+        lock(&scratch.state).name = Some(scratch.pasteboard.name().to_string());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        // Not watched: a look reports nothing.
+        scratch.copy("before");
+        look(&scratch.state);
+        assert_eq!(lock(&scratch.state).change_count, scratch.pasteboard.changeCount() - 1);
+        lock(&scratch.state).change_count = scratch.pasteboard.changeCount();
+        let sink = told.clone();
+        lock(&scratch.state).on_local_copy = Some(Arc::new(move |text| sink.lock().unwrap().push(text)));
+        scratch.copy("while watched");
+        look(&scratch.state);
+        look(&scratch.state);
+        assert_eq!(*told.lock().unwrap(), ["while watched"]);
+        stop_timer(&scratch.state);
+        scratch.copy("after");
+        look(&scratch.state);
+        assert_eq!(told.lock().unwrap().len(), 1);
     }
 
     #[test]

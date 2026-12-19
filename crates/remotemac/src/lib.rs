@@ -1,7 +1,8 @@
 //! RemoteMac: see and control other Macs.
 //!
 //! - [`Host`] shares this Mac: its screen and sound go to one viewer at a time, which controls
-//!   it, and whose camera and microphone its apps can use.
+//!   it, and whose camera and microphone its apps can use. It has more screens than one for
+//!   those that ask: each screen beside its desktop goes to a viewer of its own.
 //! - [`Viewer`] shows other Macs inside a window of the app that uses it: any number at once,
 //!   as small live pictures or one of them large and under control.
 //!

@@ -231,6 +231,7 @@ they were written for. They speak this app's protocol, so either side of a sessi
     cargo run --release --bin rmhost -- --key XXXXX-XXXXX-XXXXX-XXXXX          share this Mac
     cargo run --release --bin rmhost -- --test-pattern 1280x800 --no-input …   or a moving pattern, for tests
     cargo run --release --example rmgrid -- mini.local=KEY studio.local=KEY    several Macs in one window
+    cargo run --release --example rmgrid -- mini.local=KEY mini.local#1=KEY    a Mac's desktop and a screen beside it
     cargo run --release --bin rmbench -- --fps 60 --seconds 10 --loss 0.02 --udp   the benchmark below, in Rust
 
 `rmhost --help` and the top of `crates/remotemac/examples/rmgrid.rs` list the rest. To see a viewer's
@@ -248,6 +249,33 @@ keyboard and the pointer, sending this Mac's camera and microphone when the othe
 asks its host for a few frames a second with no sound (`VideoRequest`'s `fps`, `systemAudio` and
 `idle`), which this app's host honours too. What needs no Mac (`remotemac-core`, `remotemac-net`)
 is tested on Linux as well, on each push (`.github/workflows/ci.yml`).
+
+The Rust side is ahead of this app in four places, which the app's own host and viewer don't have yet:
+
+* **More screens than one.** A Mac shared by the Rust host shows its desktop and up to three screens
+  beside it, each a display it makes when a viewer asks for it, to the right of the last, as if a
+  monitor had been plugged in: one for a browser, say, and one for everything else. A screen is a
+  session of its own (`Viewer::connect_screen`, `VideoRequest`'s `screen`; `rmgrid HOST#1=KEY`), so
+  each is a tile and each can be opened up, and what is typed and clicked goes to the one that is.
+  Opened up, a screen is made to fit the viewer's window like the desktop of a Mac with no monitor. It
+  stays, with the windows on it, for as long as the Mac is shared and has no monitor of its own; on a
+  Mac that has one it goes shortly after its viewer does. A host says how many it shows
+  (`Welcome`'s `extraScreens`): this app's host says none, and a viewer that asks one for a screen it
+  hasn't is told so. The Mac still has one camera and one microphone for a viewer's to be: they are
+  those of the viewer that has one of its screens opened up, and failing that of its desktop's.
+* **Sound is held for no longer than the link needs.** Each end holds a little sound so that packets
+  arriving unevenly don't break it up, and what is held is delay. How much is now what the link has
+  needed in the last ten seconds or so: the deepest the buffer was drawn down and came back from, plus
+  a little. What a stall leaves behind is played off within seconds (pauses are skipped, speech is
+  played up to 3% fast) where it used to stay for minutes, a stall that is one of a kind changes
+  nothing, and a sender that stops is not a stall. `cargo test -p remotemac-core --test latency --
+  --ignored --nocapture` prints what is held on links of several kinds.
+* **The clipboard.** What was copied before a Mac's screen was opened up goes to it when it is; text
+  that is copied a second time, after something else, is sent again; and a paste typed straight after
+  a copy waits, on the host, for the text it is to paste.
+* **The pointer.** When a tile is opened up the host says at once what the pointer looks like, where
+  it used to say only when the shape next changed, and until a viewer knows it shows an arrow: there
+  is always a pointer over the picture.
 
 The camera extension and the microphone driver stay as they are, in Swift and C, since macOS loads
 them itself. `RM_BUNDLE_ID=com.example.app scripts/build-native.sh [local|team] [output folder]` builds
@@ -278,7 +306,9 @@ The host listens on TCP and UDP port 47823 and advertises `_remotemac._tcp` over
 ## Limits
 
 * One viewer at a time (a new one replaces the current one), one display: the host's main display, or
-  one made to fit the viewer.
+  one made to fit the viewer. (The Rust host: one viewer at a time for each of its screens, above.)
+* Screens beside the desktop have been exercised with test pictures in place of displays, not yet with
+  displays made on a real Mac.
 * Taking the desktop over on a host that does have monitors (*Made to Fit This Window*) has only been
   exercised with stand-in displays, not with real monitors mirroring.
 * The access key is the only credential: anyone who has it can see and control the host. Use

@@ -209,9 +209,12 @@ mod macos {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
-                    if let Some(s) = host.stats() {
+                    // A line for each screen a viewer is being shown: the desktop's as it was
+                    // before there were others, the rest with their numbers.
+                    for (screen, s) in host.screen_stats() {
                         println!(
-                            "{}x{}  {:.0} fps (captured {:.0}, lost {:.0})  {:.1} Mbps of {:.1}  encode {:.1} ms  rtt {:.1} ms  display {} Hz{}{}{}{}",
+                            "{}{}x{}  {:.0} fps (captured {:.0}, lost {:.0})  {:.1} Mbps of {:.1}  encode {:.1} ms  rtt {:.1} ms  display {} Hz{}{}{}{}",
+                            if screen == 0 { String::new() } else { format!("screen {screen}  ") },
                             s.width,
                             s.height,
                             s.fps,

@@ -85,6 +85,14 @@ impl CursorMonitor {
         on_main(move || contained(|| autoreleasepool(|_| inner.start(Arc::new(on_shape)))));
     }
 
+    /// Say what the pointer looks like now as if nothing had been said yet, picture and all:
+    /// whoever is told was not listening before, or may not have kept what it was told. Nothing
+    /// if not watching. May be called from any thread.
+    pub fn announce(&self) {
+        let inner = self.inner.clone();
+        on_main(move || contained(|| autoreleasepool(|_| inner.announce())));
+    }
+
     /// Stop watching. May be called from any thread.
     pub fn stop(&self) {
         let inner = self.inner.clone();
@@ -136,6 +144,20 @@ impl Inner {
                 timer
             };
             state.timer = Some(timer);
+        }
+        self.poll();
+    }
+
+    /// On the main thread.
+    fn announce(&self) {
+        {
+            let mut state = lock(&self.state);
+            if state.on_shape.is_none() {
+                return;
+            }
+            state.sent_ids.clear();
+            state.last_seed = -1;
+            state.last_id = 0;
         }
         self.poll();
     }

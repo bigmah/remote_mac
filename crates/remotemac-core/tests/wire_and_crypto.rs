@@ -43,6 +43,7 @@ fn control_messages_round_trip() {
             session_token: (0..16).collect(),
             has_virtual_camera: true,
             has_virtual_mic: false,
+            extra_screens: 0,
         }),
         ControlMessage::Reject { reason: "busy".into() },
         ControlMessage::Input(InputEvent::MouseMove { x: 0.25, y: 0.75, dx: -3.0, dy: 4.5 }),
@@ -92,13 +93,16 @@ fn control_messages_round_trip() {
 /// takes the defaults for them; an older app reading a newer one's simply stops where its version ends.
 #[test]
 fn messages_from_before_later_fields_still_decode() {
-    let request = VideoRequest { prefer_444: false, max_long_edge: 0, system_audio: false, idle: true, ..request() };
-    // What a viewer from before the sound and idle fields existed sends: the host takes it to
-    // want sound, and to be looking.
-    let before_tiles = VideoRequest { system_audio: true, idle: false, ..request };
+    let request = VideoRequest { prefer_444: false, max_long_edge: 0, system_audio: false, idle: true, screen: 2, ..request() };
+    // What a viewer from before a Mac had more screens than its desktop sends: the host takes
+    // it to want the desktop.
+    let before_screens = VideoRequest { screen: 0, ..request };
+    // One from before the sound and idle fields existed: the host takes it to want sound, and
+    // to be looking.
+    let before_tiles = VideoRequest { system_audio: true, idle: false, ..before_screens };
     // And one from before the display fields.
     let before_displays = VideoRequest { viewport_scale: 0, display: RemoteDisplayChoice::Automatic, ..before_tiles };
-    for (cut, expected) in [(2, before_tiles), (4, before_displays)] {
+    for (cut, expected) in [(0, request), (1, before_screens), (3, before_tiles), (5, before_displays)] {
         for message in [ControlMessage::VideoRequest(request), ControlMessage::Hello(Hello { client_name: "old".into(), app_version: "0.9".into(), video: request })] {
             let encoded = message.encoded();
             match ControlMessage::decode(&encoded[..encoded.len() - cut]).unwrap() {
@@ -118,10 +122,24 @@ fn messages_from_before_later_fields_still_decode() {
 
     // A display choice from a later version that this one doesn't know: show the host's own.
     let mut future = ControlMessage::VideoRequest(request).encoded();
-    let display = future.len() - 3;
+    let display = future.len() - 4;
     future[display] = 200;
     let ControlMessage::VideoRequest(v) = ControlMessage::decode(&future).unwrap() else { panic!("not a video request") };
     assert_eq!(v.display, RemoteDisplayChoice::HostsOwn);
+
+    // A host from before there were more screens says nothing of them: it has none.
+    let welcome = Welcome {
+        host_name: "mini".into(),
+        app_version: "1.0".into(),
+        udp_port: 47823,
+        session_token: (0..16).collect(),
+        has_virtual_camera: true,
+        has_virtual_mic: true,
+        extra_screens: 3,
+    };
+    let encoded = ControlMessage::Welcome(welcome.clone()).encoded();
+    assert_eq!(ControlMessage::decode(&encoded).unwrap(), ControlMessage::Welcome(welcome.clone()));
+    assert_eq!(ControlMessage::decode(&encoded[..encoded.len() - 1]).unwrap(), ControlMessage::Welcome(Welcome { extra_screens: 0, ..welcome }));
 
     // A message from a later version still, with fields after ours: read up to where ours ends.
     let mut longer = ControlMessage::VideoRequest(request).encoded();

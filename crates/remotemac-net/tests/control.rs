@@ -12,6 +12,7 @@ fn welcome() -> ControlMessage {
         session_token: vec![0; 16],
         has_virtual_camera: true,
         has_virtual_mic: true,
+        extra_screens: 0,
     })
 }
 

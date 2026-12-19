@@ -86,6 +86,8 @@ struct Counters {
 pub(crate) struct Session {
     id: u64,
     target: Target,
+    /// Which of the Mac's screens: 0 its desktop, 1 and up a screen of its own beside it.
+    screen: u8,
     access_key: String,
     viewer: Weak<Inner>,
     surface: Surface,
@@ -105,7 +107,7 @@ struct Attempt {
 
 impl Session {
     /// On the main thread (it makes the layer the picture appears in).
-    pub(crate) fn new(id: u64, target: Target, access_key: String, viewer: &Arc<Inner>) -> Arc<Session> {
+    pub(crate) fn new(id: u64, target: Target, access_key: String, screen: u8, viewer: &Arc<Inner>) -> Arc<Session> {
         let (commands, receiver) = mpsc::unbounded_channel();
         let settings = viewer.settings();
         Arc::new_cyclic(|weak: &Weak<Session>| {
@@ -126,6 +128,7 @@ impl Session {
             Session {
                 id,
                 target,
+                screen,
                 access_key,
                 viewer: Arc::downgrade(viewer),
                 surface,
@@ -248,6 +251,7 @@ impl Session {
                     display: settings.display,
                     system_audio: settings.play_audio,
                     idle,
+                    screen: self.screen,
                 }
             }
             // A tile: a small picture a few times a second, with the pointer drawn into it (it
@@ -265,6 +269,7 @@ impl Session {
                 display: RemoteDisplayChoice::HostsOwn,
                 system_audio: false,
                 idle,
+                screen: self.screen,
             },
         }
     }
@@ -367,11 +372,22 @@ impl Session {
 
     /// Something typed, clicked or moved on the expanded picture. Main thread.
     pub(crate) fn send_input(&self, event: InputEvent) {
-        let view_only = self.viewer.upgrade().is_none_or(|viewer| viewer.settings().view_only);
-        let shared = self.shared.lock().unwrap();
-        if !shared.live || view_only || shared.mode != Mode::Expanded {
-            return;
+        let viewer = self.viewer.upgrade();
+        let view_only = viewer.as_ref().is_none_or(|viewer| viewer.settings().view_only);
+        {
+            let shared = self.shared.lock().unwrap();
+            if !shared.live || view_only || shared.mode != Mode::Expanded {
+                return;
+            }
         }
+        // A key or a button going down may be a paste: what was copied here goes ahead of it.
+        // (Not under the lock: sending the text takes it.)
+        if let Some(viewer) = &viewer
+            && matches!(event, InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. })
+        {
+            viewer.clipboard_before_input(self.id);
+        }
+        let shared = self.shared.lock().unwrap();
         if let Some(link) = &shared.link {
             link.control.send(&ControlMessage::Input(event));
         }
@@ -574,7 +590,22 @@ impl Session {
             shared.host_has_camera = welcome.has_virtual_camera;
             shared.host_has_mic = welcome.has_virtual_mic;
         }
-        self.emit(Event::Host { name: welcome.host_name.clone(), has_camera: welcome.has_virtual_camera, has_microphone: welcome.has_virtual_mic });
+        self.emit(Event::Host {
+            name: welcome.host_name.clone(),
+            has_camera: welcome.has_virtual_camera,
+            has_microphone: welcome.has_virtual_mic,
+            extra_screens: welcome.extra_screens,
+        });
+        // A host from before a Mac had screens beside its desktop took no notice of which was
+        // asked for, and would show its desktop a second time.
+        if self.screen > welcome.extra_screens {
+            control.send(&ControlMessage::Bye { reason: "The viewer asked for a screen this host hasn't".to_string() });
+            control.close();
+            return Outcome::Closed(Reason::Host(match welcome.extra_screens {
+                0 => "That Mac shows only its desktop. Update what shares it there to have screens beside it.".to_string(),
+                most => format!("That Mac shows {most} screens beside its desktop, and no more."),
+            }));
+        }
 
         // Media: the same address the control connection reached, on the host's media port.
         let attempt = Arc::new(Attempt { transport: OnceLock::new(), decoder: OnceLock::new(), delay: Mutex::new(DelayEstimator::new(10.0)) });

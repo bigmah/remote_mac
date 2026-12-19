@@ -198,6 +198,11 @@ pub struct VideoRequest {
     pub system_audio: bool,
     /// Nobody is looking (the panel is hidden): about a frame a second is plenty, and no sound.
     pub idle: bool,
+    /// Which of the host's screens: 0 is its desktop, and 1 and up are screens of their own
+    /// beside it, each a display the host makes (see [`Welcome::extra_screens`]). Said in the
+    /// hello and the same for as long as the connection lasts: a viewer that shows two of a
+    /// Mac's screens is connected to it twice.
+    pub screen: u8,
 }
 
 impl VideoRequest {
@@ -214,6 +219,7 @@ impl VideoRequest {
             display: RemoteDisplayChoice::Automatic,
             system_audio: true,
             idle: false,
+            screen: 0,
         }
     }
 
@@ -229,6 +235,7 @@ impl VideoRequest {
         w.u8(self.display as u8);
         w.bool(self.system_audio);
         w.bool(self.idle);
+        w.u8(self.screen);
     }
 
     fn decode(r: &mut ByteReader<'_>) -> Result<VideoRequest, WireError> {
@@ -246,6 +253,9 @@ impl VideoRequest {
         if r.remaining() >= 2 {
             v.system_audio = r.bool()?;
             v.idle = r.bool()?;
+        }
+        if r.remaining() >= 1 {
+            v.screen = r.u8()?;
         }
         Ok(v)
     }
@@ -267,6 +277,14 @@ pub struct Welcome {
     pub session_token: Vec<u8>,
     pub has_virtual_camera: bool,
     pub has_virtual_mic: bool,
+    /// How many screens beside its desktop the host will show ([`VideoRequest::screen`] 1 to
+    /// this many). 0 from one that has only its desktop, or is from before there were any.
+    pub extra_screens: u8,
+}
+
+impl Welcome {
+    /// The most screens beside its desktop a host shows.
+    pub const MOST_EXTRA_SCREENS: u8 = 3;
 }
 
 /// Describes the stream the host is currently producing.
@@ -373,6 +391,7 @@ impl ControlMessage {
                 w.blob(&m.session_token);
                 w.bool(m.has_virtual_camera);
                 w.bool(m.has_virtual_mic);
+                w.u8(m.extra_screens);
             }
             ControlMessage::Reject { reason } => {
                 w.u8(3);
@@ -467,6 +486,7 @@ impl ControlMessage {
                 session_token: r.blob()?.to_vec(),
                 has_virtual_camera: r.bool()?,
                 has_virtual_mic: r.bool()?,
+                extra_screens: if r.remaining() >= 1 { r.u8()? } else { 0 },
             }),
             3 => ControlMessage::Reject { reason: r.string()? },
             4 => ControlMessage::Input(InputEvent::decode(&mut r)?),

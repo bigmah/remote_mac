@@ -264,6 +264,54 @@ thread_local! {
     };
 }
 
+/// Which pointer this Mac shows over a picture it works on.
+///
+/// The host either draws its pointer into the picture, when the one here is hidden over it, or
+/// leaves it out and says what it looks like, when the one here takes that shape. Which of the
+/// two it is changes while a screen is open (a tile has the pointer in its picture, and opened
+/// up it has not), and the two things the host says arrive in either order: neither may be
+/// what makes the pointer appear, or there are times it does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pointer {
+    /// The host draws its pointer into the picture.
+    in_video: bool,
+    /// The shape the host last said its pointer has, if there is a picture of it here.
+    shape: Option<u64>,
+}
+
+/// What a [`Pointer`] comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerLooks {
+    /// The picture has the pointer in it.
+    Hidden,
+    /// The host has not said what its pointer looks like, or said a shape it has sent no
+    /// picture of: a pointer of some kind beats none.
+    Arrow,
+    Shape(u64),
+}
+
+impl Pointer {
+    fn looks(self) -> PointerLooks {
+        match (self.in_video, self.shape) {
+            (true, _) => PointerLooks::Hidden,
+            (false, Some(id)) => PointerLooks::Shape(id),
+            (false, None) => PointerLooks::Arrow,
+        }
+    }
+
+    /// The host said whether the pointer is in the picture it sends.
+    fn streamed(self, in_video: bool) -> Self {
+        Self { in_video, ..self }
+    }
+
+    /// The host said its pointer has the shape `id`. `pictured`: there is a picture of that
+    /// shape here. (Kept while the host draws the pointer too: it is what the pointer here
+    /// looks like the moment the host stops.)
+    fn shaped(self, id: u64, pictured: bool) -> Self {
+        Self { shape: pictured.then_some(id), ..self }
+    }
+}
+
 // MARK: The stage
 
 /// What the stage tells about the display its window is on.
@@ -586,11 +634,9 @@ struct ScreenIvars {
     /// The layer the picture is drawn into.
     picture: Retained<CALayer>,
     video_rect: Cell<NSRect>,
-    remote_cursor: RefCell<Option<Retained<NSCursor>>>,
-    hide_local_cursor: Cell<bool>,
+    pointer: Cell<Pointer>,
     /// The cursors the host has sent, by the id it gave them.
     cursors: RefCell<HashMap<u64, Retained<NSCursor>>>,
-    cursor_in_video: Cell<bool>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     key_monitor: RefCell<Option<Retained<AnyObject>>>,
     /// Counts the viewport reports asked for: one that is waiting goes ahead only if none was
@@ -836,10 +882,8 @@ impl ScreenView {
             handlers: Kept::new(handlers),
             picture: picture.retain(),
             video_rect: Cell::new(NSRect::ZERO),
-            remote_cursor: RefCell::new(Some(NSCursor::arrowCursor())),
-            hide_local_cursor: Cell::new(false),
+            pointer: Cell::new(Pointer::default()),
             cursors: RefCell::new(HashMap::new()),
-            cursor_in_video: Cell::new(false),
             tracking_area: RefCell::new(None),
             key_monitor: RefCell::new(None),
             resize_debounce: Cell::new(0),
@@ -1131,19 +1175,23 @@ impl ScreenView {
     // MARK: Cursor
 
     fn cursor_to_show(&self) -> Retained<NSCursor> {
-        if self.ivars().hide_local_cursor.get() {
-            return TRANSPARENT_CURSOR.with(|cursor| cursor.clone());
+        let ivars = self.ivars();
+        match ivars.pointer.get().looks() {
+            PointerLooks::Hidden => TRANSPARENT_CURSOR.with(|cursor| cursor.clone()),
+            PointerLooks::Arrow => NSCursor::arrowCursor(),
+            PointerLooks::Shape(id) => ivars.cursors.borrow().get(&id).cloned().unwrap_or_else(NSCursor::arrowCursor),
         }
-        self.ivars().remote_cursor.borrow().clone().unwrap_or_else(NSCursor::arrowCursor)
     }
 
-    /// The remote pointer changed (None: hide the pointer here, because the host draws it).
-    fn cursor_changed(&self, cursor: Option<Retained<NSCursor>>) {
-        let ivars = self.ivars();
-        ivars.hide_local_cursor.set(cursor.is_none());
-        if let Some(cursor) = cursor {
-            *ivars.remote_cursor.borrow_mut() = Some(cursor);
+    /// What the pointer is to look like over the picture, from now on.
+    fn pointer_changed(&self, pointer: Pointer) {
+        if self.ivars().pointer.replace(pointer) != pointer {
+            self.show_pointer();
         }
+    }
+
+    /// Have the pointer look as it is to, now.
+    fn show_pointer(&self) {
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);
         }
@@ -1151,6 +1199,20 @@ impl ScreenView {
         // pointer is over the picture.
         if self.pointer_is_inside() {
             self.cursor_to_show().set();
+        }
+    }
+
+    /// The pointer moved over the picture: it is the one this screen shows, whatever else in
+    /// the window has had a say since it came in. (A cursor rect is only acted on as the
+    /// pointer crosses its edge, and a web view under or beside this screen sets the pointer
+    /// for what it takes to be under it whenever it sees fit.)
+    fn keep_pointer(&self, point: NSPoint) {
+        if !self.takes_pointer() || !contains(self.ivars().video_rect.get(), point) {
+            return;
+        }
+        let wanted = self.cursor_to_show();
+        if Retained::as_ptr(&NSCursor::currentCursor()) != Retained::as_ptr(&wanted) {
+            wanted.set();
         }
     }
 
@@ -1202,6 +1264,7 @@ impl ScreenView {
             && point.y >= bounds.origin.y
             && point.y <= bounds.origin.y + bounds.size.height;
         if inside {
+            self.keep_pointer(point);
             self.moved(event);
         }
     }
@@ -1474,10 +1537,7 @@ impl Screen {
     /// stream's) and lets it be shown pixel for pixel when it fits to within a couple of pixels.
     pub fn set_stream(&self, info: &StreamInfo) {
         let ivars = self.view.ivars();
-        ivars.cursor_in_video.set(info.cursor_in_video);
-        if info.cursor_in_video {
-            self.view.cursor_changed(None);
-        }
+        self.view.pointer_changed(ivars.pointer.get().streamed(info.cursor_in_video));
         let Some((aspect, pixels)) = picture_shape(info) else { return };
         ivars.stream_pixels.set(pixels);
         if (aspect - ivars.stream_aspect.get()).abs() > 0.001 {
@@ -1499,16 +1559,15 @@ impl Screen {
             image.addRepresentation(&rep);
             let hot_spot = NSPoint::new(f64::from(shape.hot_x), f64::from(shape.hot_y));
             let mut cursors = ivars.cursors.borrow_mut();
-            cursors.insert(shape.id, NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hot_spot));
-            if cursors.len() > 200 {
+            if cursors.len() >= 200 {
                 cursors.clear();
             }
+            cursors.insert(shape.id, NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hot_spot));
         }
-        if ivars.cursor_in_video.get() {
-            return;
-        }
-        let Some(cursor) = ivars.cursors.borrow().get(&shape.id).cloned() else { return };
-        self.view.cursor_changed(Some(cursor));
+        let pictured = ivars.cursors.borrow().contains_key(&shape.id);
+        ivars.pointer.set(ivars.pointer.get().shaped(shape.id, pictured));
+        // (Even if it is the shape it was: the host may have sent the picture of it again.)
+        self.view.show_pointer();
     }
 
     /// The room it has now, if it is in a window and has a size.
@@ -1692,6 +1751,34 @@ mod tests {
 
     fn near(a: Rect, b: Rect) -> bool {
         (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9 && (a.width - b.width).abs() < 1e-9 && (a.height - b.height).abs() < 1e-9
+    }
+
+    #[test]
+    fn there_is_a_pointer_over_the_picture_whenever_the_host_draws_none() {
+        use PointerLooks::*;
+        // Before the host has said anything: this Mac's arrow.
+        let pointer = Pointer::default();
+        assert_eq!(pointer.looks(), Arrow);
+
+        // A tile: the pointer is in the picture, and the one here hidden over it.
+        let tile = pointer.streamed(true);
+        assert_eq!(tile.looks(), Hidden);
+        // Opened up, the host leaves the pointer out of the picture. It may say nothing more of
+        // what it looks like for a long while (it says so when it changes): there is one here
+        // all the same.
+        assert_eq!(tile.streamed(false).looks(), Arrow);
+
+        // What the host says of the shape and of the picture arrive in either order.
+        assert_eq!(tile.shaped(7, true).looks(), Hidden);
+        assert_eq!(tile.shaped(7, true).streamed(false).looks(), Shape(7));
+        assert_eq!(tile.streamed(false).shaped(7, true).looks(), Shape(7));
+        // Back to a tile and out again: the shape is the one last heard of.
+        assert_eq!(tile.shaped(7, true).streamed(false).streamed(true).shaped(9, true).streamed(false).looks(), Shape(9));
+
+        // A shape there is no picture of here (the host took it to have been sent): an arrow,
+        // and not whatever was shown before, nor nothing.
+        assert_eq!(pointer.shaped(7, true).shaped(8, false).looks(), Arrow);
+        assert_eq!(tile.shaped(8, false).streamed(false).looks(), Arrow);
     }
 
     #[test]

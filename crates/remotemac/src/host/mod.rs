@@ -1,10 +1,11 @@
 //! Sharing this Mac: listens for viewers, authenticates them and runs at most one session at a
-//! time. (Port of `HostServer` in `App/Sources/Host/HostSession.swift`.)
+//! time for each of its screens: its desktop, and the screens beside it that viewers ask for.
+//! (Port of `HostServer` in `App/Sources/Host/HostSession.swift`, which has the desktop only.)
 
 mod session;
 mod source;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr::NonNull;
@@ -18,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::NSApplicationWillTerminateNotification;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
-use remotemac_core::{ControlMessage, Handshake, InputEvent, VideoRequest, info};
+use remotemac_core::{ControlMessage, Handshake, InputEvent, VideoRequest, Welcome, info};
 use remotemac_macos::display::HostDisplayManager;
 use remotemac_macos::system::Activity;
 use remotemac_net::{Advertiser, ControlChannel, UdpLink};
@@ -236,7 +237,7 @@ impl Host {
         let server = Arc::new(Server {
             config: Arc::new(config),
             events: self.events.clone(),
-            active: Mutex::new(None),
+            active: Mutex::new(BTreeMap::new()),
             pending: Mutex::new(0),
             flows: Mutex::new(HashMap::new()),
             port: Mutex::new(0),
@@ -277,27 +278,38 @@ impl Host {
         (port != 0).then_some(port)
     }
 
-    /// Send the viewer away (it may come back).
+    /// Send the viewers away, of every screen (they may come back).
     pub fn disconnect_client(&self) {
-        if let Some(running) = self.running.lock().unwrap().as_ref()
-            && let Some(session) = running.server.active.lock().unwrap().clone()
-        {
+        let sessions: Vec<Arc<Session>> = match self.running.lock().unwrap().as_ref() {
+            Some(running) => running.server.active.lock().unwrap().values().cloned().collect(),
+            None => return,
+        };
+        for session in sessions {
             session.close(Some("Disconnected by the host".to_string()));
         }
     }
 
-    /// The name the connected viewer gave, if one is connected.
+    /// The name the connected viewer gave, if one is connected: the desktop's, or failing
+    /// that the viewer of the first screen beside it that has one.
     pub fn client(&self) -> Option<String> {
         let running = self.running.lock().unwrap();
         let active = running.as_ref()?.server.active.lock().unwrap();
-        active.as_ref().map(|session| session.client_name.clone())
+        active.values().next().map(|session| session.client_name.clone())
     }
 
-    /// How the session with the connected viewer is doing.
+    /// How the session with the connected viewer is doing: the desktop's, or failing that
+    /// the first screen's beside it that has one.
     pub fn stats(&self) -> Option<HostSessionStats> {
-        let running = self.running.lock().unwrap();
-        let active = running.as_ref()?.server.active.lock().unwrap();
-        active.as_ref().map(|session| session.stats())
+        self.screen_stats().into_iter().next().map(|(_, stats)| stats)
+    }
+
+    /// How each screen's session is doing, by the screen's number (0: the desktop).
+    pub fn screen_stats(&self) -> Vec<(u8, HostSessionStats)> {
+        let sessions: Vec<(u8, Arc<Session>)> = match self.running.lock().unwrap().as_ref() {
+            Some(running) => running.server.active.lock().unwrap().iter().map(|(screen, session)| (*screen, session.clone())).collect(),
+            None => return Vec::new(),
+        };
+        sessions.into_iter().map(|(screen, session)| (screen, session.stats())).collect()
     }
 }
 
@@ -315,24 +327,24 @@ impl Drop for Host {
 }
 
 impl Running {
-    /// Stops listening and ends the session, which is returned if there was one: it puts this
-    /// Mac back as it was a moment later, on a thread of its own.
-    fn shut_down(self) -> Option<Arc<Session>> {
+    /// Stops listening and ends the sessions, which are returned: each puts this Mac back as
+    /// it was a moment later, on a thread of its own.
+    fn shut_down(self) -> Vec<Arc<Session>> {
         let _ = self.stop.send(true);
-        let session = self.server.active.lock().unwrap().take();
-        if let Some(session) = &session {
+        let sessions: Vec<Arc<Session>> = std::mem::take(&mut *self.server.active.lock().unwrap()).into_values().collect();
+        for session in &sessions {
             session.close(Some("Host stopped sharing".to_string()));
         }
         if self.server.config.source == HostSource::Screen {
             HostDisplayManager::shared().set_sharing(false);
         }
-        session
+        sessions
     }
 
     fn shut_down_and_settle(self, within: Duration) {
-        let Some(session) = self.shut_down() else { return };
+        let sessions = self.shut_down();
         let until = std::time::Instant::now() + within;
-        while !session.is_settled() && std::time::Instant::now() < until {
+        while sessions.iter().any(|session| !session.is_settled()) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -341,7 +353,8 @@ impl Running {
 struct Server {
     config: Arc<HostConfig>,
     events: Events,
-    active: Mutex<Option<Arc<Session>>>,
+    /// The session each screen has, by the screen's number (0: the desktop).
+    active: Mutex<BTreeMap<u8, Arc<Session>>>,
     /// Connections that have not got as far as a session yet.
     pending: Mutex<usize>,
     /// Whose datagrams are whose: the media flows of sessions, by where they come from.
@@ -458,9 +471,21 @@ impl Server {
             link.deliver(Bytes::copy_from_slice(datagram));
             return;
         }
-        let Some(session) = self.active.lock().unwrap().clone() else { return };
-        if let Some(link) = session.accept_media(socket, peer, datagram) {
-            self.flows.lock().unwrap().insert(peer, link);
+        let waiting: Vec<Arc<Session>> = self.active.lock().unwrap().values().cloned().collect();
+        for session in waiting {
+            if let Some(link) = session.accept_media(socket, peer, datagram) {
+                self.flows.lock().unwrap().insert(peer, link);
+                return;
+            }
+        }
+    }
+
+    /// How many screens beside its desktop this Mac shows.
+    fn extra_screens(&self) -> u8 {
+        match self.config.source {
+            HostSource::Screen => HostDisplayManager::extra_screens(),
+            // Nobody's screen, as many times over as there can be.
+            HostSource::TestPattern { .. } => Welcome::MOST_EXTRA_SCREENS,
         }
     }
 
@@ -480,6 +505,17 @@ impl Server {
             let Ok(Some((channel, keys, client_name, request))) = greeted else { return };
             let (reader, writer) = channel.split();
             let control = writer.into_sender();
+            let (screen, screens) = (request.screen, server.extra_screens());
+            if screen > screens {
+                let reason = match screens {
+                    0 => "This Mac can't be given a screen beside its desktop: that takes macOS 14 or later.".to_string(),
+                    _ => format!("This Mac shows {screens} screens beside its desktop, and no more."),
+                };
+                control.send(&ControlMessage::Reject { reason });
+                // (Long enough for it to be read before the connection goes.)
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return;
+            }
             let (commands, receiver) = mpsc::unbounded_channel();
             let owner = Arc::downgrade(&server);
             let session = Session::new(
@@ -487,6 +523,7 @@ impl Server {
                 client_name,
                 request,
                 server.config.clone(),
+                screens,
                 control.clone(),
                 keys,
                 Handshake::random_nonce(),
@@ -498,9 +535,9 @@ impl Server {
                 }),
             );
             {
-                // One controller at a time: the newest authenticated viewer wins.
+                // One controller of a screen at a time: the newest authenticated viewer wins.
                 let mut active = server.active.lock().unwrap();
-                if let Some(previous) = active.replace(session.clone()) {
+                if let Some(previous) = active.insert(screen, session.clone()) {
                     previous.close(Some("Another viewer connected".to_string()));
                 }
             }
@@ -525,18 +562,22 @@ impl Server {
         if let Some(peer) = session.media_peer() {
             self.flows.lock().unwrap().remove(&peer);
         }
-        let was_active = {
+        let (was_active, left) = {
             let mut active = self.active.lock().unwrap();
-            if active.as_ref().is_some_and(|current| current.id == session.id) {
-                *active = None;
-                true
-            } else {
-                false
+            let screen = active.iter().find(|(_, current)| current.id == session.id).map(|(screen, _)| *screen);
+            if let Some(screen) = screen {
+                active.remove(&screen);
             }
+            (screen.is_some(), active.values().next().map(|other| other.client_name.clone()))
         };
         // (A viewer pushed aside by a newer one is no longer the active one: nothing to say.)
-        if was_active {
-            self.emit(HostEvent::ClientDisconnected(reason));
+        if !was_active {
+            return;
+        }
+        match left {
+            // Somebody is still shown another of its screens: it is theirs that is connected.
+            Some(other) => self.emit(HostEvent::ClientConnected(other)),
+            None => self.emit(HostEvent::ClientDisconnected(reason)),
         }
     }
 }
