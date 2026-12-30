@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use remotemac_core::{
-    Clock, ControlMessage, DelayEstimator, Hello, HostReport, InputEvent, MediaEvent, ReceiverReport, RemoteDisplayChoice, RollingStat, StreamInfo,
-    VideoRequest, Welcome,
+    Clock, ControlMessage, DelayEstimator, Hello, HostReport, InputEvent, MediaEvent, ReceiverReport, RemoteDisplayChoice, RollingStat, ScreensAsk,
+    StreamInfo, VideoRequest, Welcome,
 };
 use remotemac_macos::codec::{VideoDecoder, VideoFrameInfo};
 use remotemac_macos::presenter::{Presented, Surface};
@@ -53,6 +53,7 @@ struct Shared {
     mic_mode: Uplink,
     host_has_camera: bool,
     host_has_mic: bool,
+    host_takes_asks: bool,
     host_wants_camera: bool,
     host_wants_mic: bool,
     /// What the host was last told is being sent.
@@ -140,6 +141,7 @@ impl Session {
                     mic_mode: Uplink::Auto,
                     host_has_camera: false,
                     host_has_mic: false,
+                host_takes_asks: false,
                     host_wants_camera: false,
                     host_wants_mic: false,
                     reported: (false, false),
@@ -393,6 +395,17 @@ impl Session {
         }
     }
 
+    pub(crate) fn ask(&self, ask: ScreensAsk) -> bool {
+        let shared = self.shared.lock().unwrap();
+        match &shared.link {
+            Some(link) if shared.live && shared.host_takes_asks => {
+                link.control.send(&ControlMessage::Ask(ask));
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn send_clipboard(&self, text: String) {
         if self.is_live() {
             self.send(&ControlMessage::Clipboard(text));
@@ -589,13 +602,19 @@ impl Session {
             let mut shared = self.shared.lock().unwrap();
             shared.host_has_camera = welcome.has_virtual_camera;
             shared.host_has_mic = welcome.has_virtual_mic;
+            shared.host_takes_asks = welcome.takes_asks;
         }
         self.emit(Event::Host {
             name: welcome.host_name.clone(),
             has_camera: welcome.has_virtual_camera,
             has_microphone: welcome.has_virtual_mic,
             extra_screens: welcome.extra_screens,
+            takes_asks: welcome.takes_asks,
         });
+        self.emit(Event::Trouble(None));
+        if welcome.takes_asks {
+            control.send(&ControlMessage::Ask(ScreensAsk::Trouble));
+        }
         // A host from before a Mac had screens beside its desktop took no notice of which was
         // asked for, and would show its desktop a second time.
         if self.screen > welcome.extra_screens {
@@ -675,6 +694,7 @@ impl Session {
     fn said_goodbye(&self, reason: String, was_live: bool) -> Outcome {
         match reason.as_str() {
             "Another viewer connected" => Outcome::Closed(Reason::Replaced),
+            ScreensAsk::REMOVED => Outcome::Closed(Reason::Host(reason)),
             "Disconnected by the host" | "Screen Recording permission is needed on the host" => Outcome::Closed(Reason::Host(reason)),
             "bye" => Outcome::Lost { why: "The host closed the connection.".to_string(), was_live },
             _ => Outcome::Lost { why: reason, was_live },
@@ -787,6 +807,8 @@ impl Session {
             ControlMessage::HostReport(report) => self.counters.lock().unwrap().host_report = Some(report),
             ControlMessage::RequestKeyframe => viewer.camera_keyframe_wanted(),
             ControlMessage::Clipboard(text) => viewer.clipboard_arrived(self.id, &text),
+            ControlMessage::Trouble(text) => self.emit(Event::Trouble((!text.is_empty()).then_some(text))),
+            ControlMessage::Log(text) => self.emit(Event::Log(text)),
             _ => {}
         }
         None

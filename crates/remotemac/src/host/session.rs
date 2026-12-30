@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use remotemac_core::{
     AudioJitterBuffer, BitrateController, Clock, ControlMessage, HostReport, InputEvent, MediaEvent, Opener, PcmPacketizer, ReceiverReport, RollingStat,
-    SessionKeys, StreamInfo, VideoCodec, VideoRequest, Welcome, info,
+    ScreensAsk, SessionKeys, StreamInfo, VideoCodec, VideoRequest, Welcome, info,
 };
 use remotemac_macos::camera::VirtualCameraFeeder;
 use remotemac_macos::capture::{CaptureConfig, CaptureHandlers, Geometry, ScreenCapturer, SystemAudio};
@@ -59,6 +59,8 @@ const CLIPBOARD_WAIT: Duration = Duration::from_millis(500);
 /// When the clipboard is looked at after the viewer did something that may have copied, ahead
 /// of the timer's next turn: soon, for an app that copies at once, and again for a slow one.
 const COPY_LOOKS: [Duration; 2] = [Duration::from_millis(70), Duration::from_millis(180)];
+/// The most of the log a viewer is sent.
+const LOG_SENT: usize = 96 * 1024;
 /// ⌘ in an event's modifiers, and the keys that copy with it.
 const COMMAND: u32 = 1 << 20;
 const KEY_X: u16 = 7;
@@ -88,6 +90,8 @@ pub(crate) enum Command {
     Close(Option<String>),
     BeginStreaming,
     LowerFrameRate,
+    /// The displays have changed, and settled since.
+    DisplaysChanged,
 }
 
 /// What several threads touch (the Swift's `stateLock`).
@@ -159,11 +163,16 @@ struct Queue {
     /// Whether they are taken: this Mac takes one viewer's at a time (see [`devices`]).
     takes_devices: bool,
     last_demand: Option<(bool, bool)>,
+    /// What the viewer was last told is wrong with the displays (nothing, to begin with), if
+    /// it has asked to be.
+    told_trouble: Option<String>,
     activity: Option<Activity>,
 }
 
 /// What a session calls when it is over, with why if the viewer was told.
 type OnClosed = Box<dyn Fn(&Session, Option<String>) + Send + Sync>;
+/// What a session calls when its viewer asks for something that isn't this session's alone.
+type OnAsked = Box<dyn Fn(&Session, ScreensAsk) + Send + Sync>;
 
 pub(crate) struct Session {
     pub(crate) id: u64,
@@ -184,6 +193,7 @@ pub(crate) struct Session {
     media_peer: OnceLock<SocketAddr>,
     commands: mpsc::UnboundedSender<Command>,
     on_closed: OnClosed,
+    on_asked: OnAsked,
 
     shared: Mutex<Shared>,
     video: Mutex<Video>,
@@ -348,6 +358,7 @@ impl Session {
         token: Vec<u8>,
         commands: mpsc::UnboundedSender<Command>,
         on_closed: OnClosed,
+        on_asked: OnAsked,
     ) -> Arc<Self> {
         let mic_jitter = Arc::new(AudioJitterBuffer::new(1, 25.0));
         Arc::new_cyclic(|weak: &Weak<Session>| {
@@ -400,6 +411,7 @@ impl Session {
                 media_peer: OnceLock::new(),
                 commands,
                 on_closed,
+                on_asked,
                 shared: Mutex::new(Shared {
                     request,
                     encoder: None,
@@ -483,6 +495,11 @@ impl Session {
         let _ = self.commands.send(Command::Close(reason));
     }
 
+    /// The displays have changed: what is captured, and where a click on it lands, may have too.
+    pub(crate) fn displays_changed(&self) {
+        let _ = self.commands.send(Command::DisplaysChanged);
+    }
+
     /// What the viewer is told once it has said hello.
     pub(crate) fn welcome(&self, udp_port: u16) -> ControlMessage {
         ControlMessage::Welcome(Welcome {
@@ -493,6 +510,7 @@ impl Session {
             has_virtual_camera: self.offers_devices() && (self.stands_in() || VirtualCameraFeeder::is_available()),
             has_virtual_mic: self.offers_devices() && (self.stands_in() || VirtualMic::is_available()),
             extra_screens: self.extra_screens,
+            takes_asks: true,
         })
     }
 
@@ -527,6 +545,7 @@ impl Session {
             said_uplink: (false, false),
             takes_devices: false,
             last_demand: None,
+            told_trouble: None,
             activity: None,
         };
         // Don't let half-open connections linger.
@@ -558,6 +577,7 @@ impl Session {
                         status = Some(ticks);
                     }
                     Some(Command::LowerFrameRate) => self.lower_frame_rate(&mut queue),
+                    Some(Command::DisplaysChanged) => self.reconfigure_capture(&mut queue),
                     None => self.finish(&mut queue, None),
                 },
                 _ = &mut deadline, if !self.streaming() => self.finish(&mut queue, Some("Handshake timed out".to_string())),
@@ -778,6 +798,12 @@ impl Session {
                 }
             }
             ControlMessage::Bye { .. } => self.finish(queue, Some("Viewer disconnected".to_string())),
+            ControlMessage::Ask(ScreensAsk::Trouble) => queue.told_trouble = Some(String::new()),
+            ControlMessage::Ask(ScreensAsk::Log) => {
+                let log = remotemac_core::log::tail(LOG_SENT).unwrap_or_default();
+                self.control.send(&ControlMessage::Log(log));
+            }
+            ControlMessage::Ask(ask) => (self.on_asked)(self, ask),
             _ => {}
         }
     }
@@ -1538,6 +1564,13 @@ impl Session {
         };
         if let Some(report) = report {
             self.control.send(&ControlMessage::HostReport(report));
+        }
+        if let Some(told) = &mut queue.told_trouble {
+            let trouble = if self.source.shows_a_display() { HostDisplayManager::shared().trouble() } else { None }.unwrap_or_default();
+            if *told != trouble {
+                self.control.send(&ControlMessage::Trouble(trouble.clone()));
+                *told = trouble;
+            }
         }
         // Tell the viewer when an app here opens (or closes) the virtual camera / microphone,
         // so it can switch its real devices on only while they are wanted: of this viewer,

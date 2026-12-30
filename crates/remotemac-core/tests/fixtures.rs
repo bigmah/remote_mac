@@ -74,6 +74,7 @@ fn welcome() -> ControlMessage {
         has_virtual_camera: true,
         has_virtual_mic: false,
         extra_screens: 0,
+        takes_asks: false,
     })
 }
 

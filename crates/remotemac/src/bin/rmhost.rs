@@ -3,9 +3,11 @@
 //! ```text
 //! rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute]
 //!        [--no-input] [--no-clipboard | --clipboard-name NAME]
-//!        [--no-devices | --stand-in-devices] [--stats]
+//!        [--no-devices | --stand-in-devices] [--stats] [--log FILE]
 //!        [--test-pattern [WIDTHxHEIGHT]] [--hue 0…1]
 //! ```
+//!
+//! `--log` keeps what it says in a file, which a viewer can then ask for.
 //!
 //! With no key given, the one the RemoteMac app uses on this Mac (made the first time it is
 //! needed). `--test-pattern` shares a moving picture instead of the screen, for trying things
@@ -46,7 +48,7 @@ mod macos {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute] [--no-input] [--no-clipboard | --clipboard-name NAME] [--no-devices | --stand-in-devices] [--stats] [--test-pattern [WIDTHxHEIGHT]] [--hue 0..1]"
+            "usage: rmhost [--port N] [--key KEY] [--name NAME] [--no-advertise] [--mute] [--no-input] [--no-clipboard | --clipboard-name NAME] [--no-devices | --stand-in-devices] [--stats] [--log FILE] [--test-pattern [WIDTHxHEIGHT]] [--hue 0..1]"
         );
         std::process::exit(2);
     }
@@ -76,6 +78,13 @@ mod macos {
                 "--no-devices" => devices = false,
                 "--stand-in-devices" => stand_ins = true,
                 "--stats" => stats = true,
+                "--log" => {
+                    let path = value("--log");
+                    if let Err(error) = remotemac::core::log::keep_in(path.as_ref()) {
+                        eprintln!("could not keep a log in {path}: {error}");
+                        std::process::exit(2);
+                    }
+                }
                 "--test-pattern" => {
                     let size = args.next_if(|next| !next.starts_with("--"));
                     pattern = Some(match size {

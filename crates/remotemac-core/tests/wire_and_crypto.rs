@@ -44,6 +44,7 @@ fn control_messages_round_trip() {
             has_virtual_camera: true,
             has_virtual_mic: false,
             extra_screens: 0,
+            takes_asks: false,
         }),
         ControlMessage::Reject { reason: "busy".into() },
         ControlMessage::Input(InputEvent::MouseMove { x: 0.25, y: 0.75, dx: -3.0, dy: 4.5 }),
@@ -83,6 +84,12 @@ fn control_messages_round_trip() {
         ControlMessage::Clipboard("hello\nworld 🌍".into()),
         ControlMessage::HostReport(HostReport { captured_fps: 118.5, sent_fps: 117.0, lost_fps: 1.5, encode_ms: 6.25, capture_gaps: 2.0 }),
         ControlMessage::Bye { reason: "user".into() },
+        ControlMessage::Ask(ScreensAsk::Trouble),
+        ControlMessage::Ask(ScreensAsk::Remove(2)),
+        ControlMessage::Ask(ScreensAsk::Reset),
+        ControlMessage::Ask(ScreensAsk::Log),
+        ControlMessage::Log("2026-12-24 18:03:07Z info display: made screen 1 — ünïcode\n".repeat(2000)),
+        ControlMessage::Trouble(String::new()),
     ];
     for m in messages {
         assert_eq!(ControlMessage::decode(&m.encoded()).unwrap(), m);
@@ -136,10 +143,16 @@ fn messages_from_before_later_fields_still_decode() {
         has_virtual_camera: true,
         has_virtual_mic: true,
         extra_screens: 3,
+        takes_asks: true,
     };
     let encoded = ControlMessage::Welcome(welcome.clone()).encoded();
     assert_eq!(ControlMessage::decode(&encoded).unwrap(), ControlMessage::Welcome(welcome.clone()));
-    assert_eq!(ControlMessage::decode(&encoded[..encoded.len() - 1]).unwrap(), ControlMessage::Welcome(Welcome { extra_screens: 0, ..welcome }));
+    // Nor one from before it could be asked about them: it is not asked.
+    assert_eq!(ControlMessage::decode(&encoded[..encoded.len() - 1]).unwrap(), ControlMessage::Welcome(Welcome { takes_asks: false, ..welcome.clone() }));
+    assert_eq!(
+        ControlMessage::decode(&encoded[..encoded.len() - 2]).unwrap(),
+        ControlMessage::Welcome(Welcome { extra_screens: 0, takes_asks: false, ..welcome })
+    );
 
     // A message from a later version still, with fields after ours: read up to where ours ends.
     let mut longer = ControlMessage::VideoRequest(request).encoded();

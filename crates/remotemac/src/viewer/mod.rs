@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use remotemac_core::{HostReport, InputEvent, RemoteDisplayChoice, VideoCodec};
+use remotemac_core::{HostReport, InputEvent, RemoteDisplayChoice, ScreensAsk, VideoCodec};
 use remotemac_macos::clipboard::ClipboardSync;
 use remotemac_macos::codec::{EncoderSettings, VideoEncoder};
 use remotemac_macos::presenter::FramePresenter;
@@ -155,8 +155,9 @@ pub struct Stats {
 pub enum Event {
     State(State),
     /// The remote Mac has said who it is and what it has. `extra_screens`: how many screens
-    /// beside its desktop it shows (see [`Viewer::connect_screen`]).
-    Host { name: String, has_camera: bool, has_microphone: bool, extra_screens: u8 },
+    /// beside its desktop it shows (see [`Viewer::connect_screen`]). `takes_asks`: whether it
+    /// can be asked to remove one, start over or send its log (see [`Viewer::ask`]).
+    Host { name: String, has_camera: bool, has_microphone: bool, extra_screens: u8, takes_asks: bool },
     /// The size of the picture being streamed (pixels) and of the remote display (points).
     StreamSize { width: u16, height: u16, display_width: u16, display_height: u16 },
     /// An app on the remote Mac has opened (or closed) the camera or microphone it is offered.
@@ -164,6 +165,11 @@ pub enum Event {
     /// What is being sent to the remote Mac now.
     Uplink { camera: bool, mic: bool },
     Stats(Stats),
+    /// What is wrong with the remote Mac's displays, in words for whoever is looking, or that
+    /// nothing is any more.
+    Trouble(Option<String>),
+    /// The end of the remote Mac's log, which was asked for. Empty if it keeps none.
+    Log(String),
     /// ⌃⌥⎋ was pressed on the expanded picture: the app should make it a tile again.
     MinimizeRequested,
 }
@@ -599,6 +605,14 @@ impl Viewer {
         if let Some(session) = self.inner.session(id.0) {
             session.request_keyframe();
         }
+    }
+
+    /// Ask a session's host about its screens: to take one away ([`ScreensAsk::Remove`]), to
+    /// start over with all of them ([`ScreensAsk::Reset`]: its sessions end, and connect again by
+    /// themselves), or for its log ([`Event::Log`] follows). Says whether it was sent: not while
+    /// the session isn't live, nor to a host from before it could be asked.
+    pub fn ask(&self, id: SessionId, ask: ScreensAsk) -> bool {
+        self.inner.session(id.0).is_some_and(|session| session.ask(ask))
     }
 
     /// The cameras on this Mac that can be sent.

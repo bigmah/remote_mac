@@ -83,11 +83,14 @@ final class WireTests: XCTestCase {
 
         // A host from before there were more screens says nothing of them: it has none.
         var welcome = Welcome(hostName: "mini", appVersion: "1.0", udpPort: 47823, sessionToken: Data((0..<16).map { UInt8($0) }), hasVirtualCamera: true, hasVirtualMic: true,
-                              extraScreens: 3)
+                              extraScreens: 3, takesAsks: true)
         let encoded = ControlMessage.welcome(welcome).encoded()
         XCTAssertEqual(try ControlMessage(decoding: encoded), .welcome(welcome))
-        welcome.extraScreens = 0
+        // Nor one from before it could be asked about them.
+        welcome.takesAsks = false
         XCTAssertEqual(try ControlMessage(decoding: Data(encoded.dropLast(1))), .welcome(welcome))
+        welcome.extraScreens = 0
+        XCTAssertEqual(try ControlMessage(decoding: Data(encoded.dropLast(2))), .welcome(welcome))
     }
 
     func testDisplayMadeToFitTheViewer() {

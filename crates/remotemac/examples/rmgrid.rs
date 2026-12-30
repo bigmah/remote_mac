@@ -26,6 +26,9 @@
 //! - `--expand N@SECONDS`    open tile N (from 0) so many seconds in
 //! - `--collapse@SECONDS`    make it a tile again
 //! - `--hide@SECONDS`, `--show@SECONDS`   as the app does when the page with the tiles is not shown
+//! - `--remove SCREEN@SECONDS`   ask the first Mac to take that screen beside its desktop away
+//! - `--reset@SECONDS`       ask it to start over with all of its screens
+//! - `--log@SECONDS`         ask it for its log
 //! - `--seconds N`           quit after so long (exit status 1 unless every Mac came to life)
 //! - `--test-input N@SECONDS`   with tile N open and its Mac sharing this Mac's main display: send
 //!   a pointer move to where the pointer already is (it must not move) and tap F19, which is
@@ -57,6 +60,7 @@ mod macos {
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer};
     use remotemac::core::Clock;
+    use remotemac::core::ScreensAsk;
     use remotemac::{Event, Events, Mode, Rect, SessionId, State, Target, Uplink, Viewer};
 
     struct Tile {
@@ -158,8 +162,8 @@ mod macos {
                     }
                     println!("[{name}] {state:?}");
                 }
-                Event::Host { name: host, has_camera, has_microphone, extra_screens } => {
-                    println!("[{name}] is \"{host}\" (camera {has_camera}, microphone {has_microphone}, {extra_screens} screens beside its desktop)")
+                Event::Host { name: host, has_camera, has_microphone, extra_screens, takes_asks } => {
+                    println!("[{name}] is \"{host}\" (camera {has_camera}, microphone {has_microphone}, {extra_screens} screens beside its desktop, can be asked about them {takes_asks})")
                 }
                 Event::StreamSize { width, height, display_width, display_height } => {
                     println!("[{name}] stream {width}x{height}, display {display_width}x{display_height} pt")
@@ -195,6 +199,12 @@ mod macos {
                         if s.display_made_for_viewer { "  display made to fit" } else { "" },
                     );
                 }
+                Event::Trouble(why) => {
+                    if let Some(why) = why {
+                        println!("[{name}] trouble: {why}");
+                    }
+                }
+                Event::Log(text) => println!("[{name}] its log, {} lines:\n{text}", text.lines().count()),
                 Event::MinimizeRequested => self.collapse(),
             }
         }
@@ -257,6 +267,8 @@ mod macos {
         hide: Option<f64>,
         show: Option<f64>,
         test_input: Option<(usize, f64)>,
+        /// What to ask the first Mac, and when.
+        asks: Vec<(ScreensAsk, f64)>,
         seconds: Option<f64>,
     }
 
@@ -330,7 +342,7 @@ mod macos {
 
     fn usage() -> ! {
         eprintln!(
-            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--no-sound] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--seconds N] HOST[:PORT][#SCREEN]=KEY …"
+            "usage: rmgrid [--size WxH] [--no-activate] [--view-only] [--no-clipboard | --clipboard-name NAME] [--no-sound] [--stand-in-devices] [--camera auto|on|off] [--mic auto|on|off] [--camera-device NAME] [--expand N@SECONDS] [--collapse@SECONDS] [--hide@SECONDS] [--show@SECONDS] [--test-input N@SECONDS] [--remove SCREEN@SECONDS] [--reset@SECONDS] [--log@SECONDS] [--seconds N] HOST[:PORT][#SCREEN]=KEY …"
         );
         std::process::exit(2);
     }
@@ -352,6 +364,10 @@ mod macos {
             let mut value = || args.next().unwrap_or_else(|| usage());
             if let Some(seconds) = arg.strip_prefix("--collapse@") {
                 options.script.collapse = Some(seconds.parse().unwrap_or_else(|_| usage()));
+            } else if let Some(seconds) = arg.strip_prefix("--reset@") {
+                options.script.asks.push((ScreensAsk::Reset, seconds.parse().unwrap_or_else(|_| usage())));
+            } else if let Some(seconds) = arg.strip_prefix("--log@") {
+                options.script.asks.push((ScreensAsk::Log, seconds.parse().unwrap_or_else(|_| usage())));
             } else if let Some(seconds) = arg.strip_prefix("--hide@") {
                 options.script.hide = Some(seconds.parse().unwrap_or_else(|_| usage()));
             } else if let Some(seconds) = arg.strip_prefix("--show@") {
@@ -369,6 +385,10 @@ mod macos {
                     "--camera-device" => options.camera_device = Some(value()),
                     "--seconds" => options.script.seconds = Some(value().parse().unwrap_or_else(|_| usage())),
                     "--expand" => options.script.expand = Some(at(&value()).unwrap_or_else(|| usage())),
+                    "--remove" => {
+                        let (screen, seconds) = at(&value()).unwrap_or_else(|| usage());
+                        options.script.asks.push((ScreensAsk::Remove(screen as u8), seconds));
+                    }
                     "--test-input" => options.script.test_input = Some(at(&value()).unwrap_or_else(|| usage())),
                     "--size" => {
                         let size = value();
@@ -478,6 +498,14 @@ mod macos {
             }
             let elapsed = Clock::now() - started;
             let mut script = script.borrow_mut();
+            script.asks.retain(|&(ask, at)| {
+                if elapsed < at {
+                    return true;
+                }
+                let sent = grid.viewer.ask(grid.tiles[0].id, ask);
+                println!("asked for {ask:?}: {}", if sent { "sent" } else { "NOT SENT" });
+                false
+            });
             if script.expand.is_some_and(|(_, at)| elapsed >= at) {
                 let (index, _) = script.expand.take().expect("checked");
                 grid.expand(index);

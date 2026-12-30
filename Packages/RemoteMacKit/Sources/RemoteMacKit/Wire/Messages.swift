@@ -164,8 +164,11 @@ public struct Welcome: Equatable {
     /// How many screens beside its desktop the host will show (`VideoRequest.screen` 1 to this many).
     /// 0 from one that has only its desktop, or is from before there were any.
     public var extraScreens: UInt8
+    /// Whether the host does what a viewer asks about its screens (remove one, start over, send its
+    /// log). This app's host doesn't, and a viewer that sees that doesn't ask.
+    public var takesAsks: Bool
     public init(hostName: String, appVersion: String, udpPort: UInt16, sessionToken: Data, hasVirtualCamera: Bool, hasVirtualMic: Bool,
-                extraScreens: UInt8 = 0) {
+                extraScreens: UInt8 = 0, takesAsks: Bool = false) {
         self.hostName = hostName
         self.appVersion = appVersion
         self.udpPort = udpPort
@@ -173,6 +176,7 @@ public struct Welcome: Equatable {
         self.hasVirtualCamera = hasVirtualCamera
         self.hasVirtualMic = hasVirtualMic
         self.extraScreens = extraScreens
+        self.takesAsks = takesAsks
     }
 }
 
@@ -300,7 +304,7 @@ public enum ControlMessage: Equatable {
             w.u8(1); w.string(h.clientName); w.string(h.appVersion); h.video.encode(into: &w)
         case let .welcome(m):
             w.u8(2); w.string(m.hostName); w.string(m.appVersion); w.u16(m.udpPort); w.blob(m.sessionToken)
-            w.bool(m.hasVirtualCamera); w.bool(m.hasVirtualMic); w.u8(m.extraScreens)
+            w.bool(m.hasVirtualCamera); w.bool(m.hasVirtualMic); w.u8(m.extraScreens); w.bool(m.takesAsks)
         case let .reject(reason):
             w.u8(3); w.string(reason)
         case let .input(e):
@@ -344,6 +348,9 @@ public enum ControlMessage: Equatable {
                                   hasVirtualCamera: try r.bool(), hasVirtualMic: try r.bool())
             if r.remaining >= 1 {
                 welcome.extraScreens = try r.u8()
+            }
+            if r.remaining >= 1 {
+                welcome.takesAsks = try r.bool()
             }
             self = .welcome(welcome)
         case 3:

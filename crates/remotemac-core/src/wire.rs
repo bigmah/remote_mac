@@ -280,6 +280,33 @@ pub struct Welcome {
     /// How many screens beside its desktop the host will show ([`VideoRequest::screen`] 1 to
     /// this many). 0 from one that has only its desktop, or is from before there were any.
     pub extra_screens: u8,
+    /// Whether the host does what a [`ScreensAsk`] asks. False from one from before there were
+    /// any, which would take the message for nonsense and end the connection: it is not sent one.
+    pub takes_asks: bool,
+}
+
+/// What a viewer asks of the host about its screens, over any of its connections to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreensAsk {
+    /// Tell this viewer what is wrong with the displays, when something is
+    /// ([`ControlMessage::Trouble`]): it knows the message, as one from before doesn't.
+    Trouble,
+    /// This screen beside the desktop (1 and up) is not wanted any more: take it away. Left
+    /// where it is if another viewer is being shown it.
+    Remove(u8),
+    /// Take away every display that was made here, end the sessions that were shown them, and
+    /// start over.
+    Reset,
+    /// Send what the host has written down of what it did ([`ControlMessage::Log`]).
+    Log,
+}
+
+impl ScreensAsk {
+    /// Why a session ends whose screen was taken away ([`ScreensAsk::Remove`]): the viewer is not
+    /// to connect to it again by itself, which would have it made anew.
+    pub const REMOVED: &str = "This screen was removed";
+    /// Why sessions end when a host starts over ([`ScreensAsk::Reset`]): their viewers come back.
+    pub const STARTING_OVER: &str = "Its screens are starting over";
 }
 
 impl Welcome {
@@ -371,6 +398,13 @@ pub enum ControlMessage {
     Bye { reason: String },
     /// The host tells the viewer how its end of the stream is doing (about once a second).
     HostReport(HostReport),
+    /// To a host that takes them only ([`Welcome::takes_asks`]).
+    Ask(ScreensAsk),
+    /// The end of the host's log, for a viewer that asked for it.
+    Log(String),
+    /// What is wrong with the host's displays, in words for whoever is looking. Empty: nothing
+    /// any more. To a viewer that asked to be told only.
+    Trouble(String),
 }
 
 impl ControlMessage {
@@ -392,6 +426,7 @@ impl ControlMessage {
                 w.bool(m.has_virtual_camera);
                 w.bool(m.has_virtual_mic);
                 w.u8(m.extra_screens);
+                w.bool(m.takes_asks);
             }
             ControlMessage::Reject { reason } => {
                 w.u8(3);
@@ -467,6 +502,25 @@ impl ControlMessage {
                 w.f32(h.encode_ms);
                 w.f32(h.capture_gaps);
             }
+            ControlMessage::Ask(ask) => {
+                w.u8(16);
+                let (kind, screen) = match ask {
+                    ScreensAsk::Trouble => (0, 0),
+                    ScreensAsk::Remove(screen) => (1, *screen),
+                    ScreensAsk::Reset => (2, 0),
+                    ScreensAsk::Log => (3, 0),
+                };
+                w.u8(kind);
+                w.u8(screen);
+            }
+            ControlMessage::Log(text) => {
+                w.u8(17);
+                w.blob(text.as_bytes());
+            }
+            ControlMessage::Trouble(text) => {
+                w.u8(18);
+                w.blob(text.as_bytes());
+            }
         }
         w.into_inner()
     }
@@ -487,6 +541,7 @@ impl ControlMessage {
                 has_virtual_camera: r.bool()?,
                 has_virtual_mic: r.bool()?,
                 extra_screens: if r.remaining() >= 1 { r.u8()? } else { 0 },
+                takes_asks: r.remaining() >= 1 && r.bool()?,
             }),
             3 => ControlMessage::Reject { reason: r.string()? },
             4 => ControlMessage::Input(InputEvent::decode(&mut r)?),
@@ -541,6 +596,15 @@ impl ControlMessage {
                 encode_ms: r.f32()?,
                 capture_gaps: r.f32()?,
             }),
+            16 => ControlMessage::Ask(match (r.u8()?, r.u8()?) {
+                (0, _) => ScreensAsk::Trouble,
+                (1, screen) => ScreensAsk::Remove(screen),
+                (2, _) => ScreensAsk::Reset,
+                (3, _) => ScreensAsk::Log,
+                _ => return Err(WireError::UnknownType),
+            }),
+            17 => ControlMessage::Log(String::from_utf8_lossy(r.blob()?).into_owned()),
+            18 => ControlMessage::Trouble(String::from_utf8_lossy(r.blob()?).into_owned()),
             _ => return Err(WireError::UnknownType),
         })
     }

@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::NSApplicationWillTerminateNotification;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
-use remotemac_core::{ControlMessage, Handshake, InputEvent, VideoRequest, Welcome, info};
+use remotemac_core::{ControlMessage, Handshake, InputEvent, ScreensAsk, VideoRequest, Welcome, info};
 use remotemac_macos::display::HostDisplayManager;
 use remotemac_macos::system::Activity;
 use remotemac_net::{Advertiser, ControlChannel, UdpLink};
@@ -244,6 +244,13 @@ impl Host {
         });
         if server.config.source == HostSource::Screen {
             HostDisplayManager::shared().set_sharing(true);
+            let shown = Arc::downgrade(&server);
+            HostDisplayManager::shared().on_change(move || {
+                if let Some(server) = shown.upgrade() {
+                    let sessions: Vec<Arc<Session>> = server.active.lock().unwrap().values().cloned().collect();
+                    sessions.iter().for_each(|session| session.displays_changed());
+                }
+            });
         }
         remotemac_net::runtime().spawn(server.clone().serve(stopped));
         *running = Some(Running { stop, server, _awake: Activity::begin_sharing("RemoteMac is sharing this Mac") });
@@ -518,6 +525,7 @@ impl Server {
             }
             let (commands, receiver) = mpsc::unbounded_channel();
             let owner = Arc::downgrade(&server);
+            let asked = owner.clone();
             let session = Session::new(
                 NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                 client_name,
@@ -531,6 +539,11 @@ impl Server {
                 Box::new(move |session, reason| {
                     if let Some(server) = owner.upgrade() {
                         server.session_closed(session, reason);
+                    }
+                }),
+                Box::new(move |session, ask| {
+                    if let Some(server) = asked.upgrade() {
+                        server.asked(session, ask);
                     }
                 }),
             );
@@ -556,6 +569,53 @@ impl Server {
             ControlMessage::Hello(hello) => Some((channel, keys, hello.client_name, hello.video)),
             _ => None,
         }
+    }
+
+    /// A viewer asks for a screen to go, or for all of them to be started over. The sessions
+    /// that show what goes are ended first, and what they had is let go of; then it goes.
+    fn asked(self: &Arc<Self>, session: &Session, ask: ScreensAsk) {
+        let ended = {
+            let active = self.active.lock().unwrap();
+            match ask {
+                // The desktop is not a screen beside itself: it goes with a reset only.
+                ScreensAsk::Remove(0) => return,
+                ScreensAsk::Remove(screen) => {
+                    let shown: Vec<Arc<Session>> = active.get(&screen).cloned().into_iter().collect();
+                    if let Some(other) = shown.iter().find(|other| other.client_name != session.client_name) {
+                        info!("screen {screen} stays: {} is being shown it, and {} asked for it to go", other.client_name, session.client_name);
+                        return;
+                    }
+                    info!("{} asked for screen {screen} to go", session.client_name);
+                    shown
+                }
+                ScreensAsk::Reset => {
+                    info!("{} asked for the screens to be started over", session.client_name);
+                    active.values().cloned().collect()
+                }
+                // The session's own to answer.
+                ScreensAsk::Trouble | ScreensAsk::Log => return,
+            }
+        };
+        let why = if ask == ScreensAsk::Reset { ScreensAsk::STARTING_OVER } else { ScreensAsk::REMOVED };
+        for session in &ended {
+            session.close(Some(why.to_string()));
+        }
+        if self.config.source != HostSource::Screen {
+            return;
+        }
+        // (On a thread of its own: it waits, for the sessions and then for the system.)
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            while ended.iter().any(|session| !session.is_settled()) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            match ask {
+                ScreensAsk::Remove(screen) => {
+                    HostDisplayManager::shared().remove_extra(screen);
+                }
+                _ => HostDisplayManager::shared().reset(),
+            }
+        });
     }
 
     fn session_closed(&self, session: &Session, reason: Option<String>) {

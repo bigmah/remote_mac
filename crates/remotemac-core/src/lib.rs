@@ -33,7 +33,7 @@ pub use packet::{NackEntry, PacketKind, VideoPacketizer};
 pub use stat::RollingStat;
 pub use transport::{MediaCore, MediaEvent, MediaStats};
 pub use wire::{
-    ControlMessage, CursorShape, Hello, HostReport, InputEvent, ReceiverReport, RemoteDisplayChoice,
+    ControlMessage, CursorShape, Hello, HostReport, InputEvent, ReceiverReport, RemoteDisplayChoice, ScreensAsk,
     StreamInfo, VideoCodec, VideoRequest, Welcome, WireError,
 };
 

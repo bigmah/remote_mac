@@ -250,7 +250,7 @@ asks its host for a few frames a second with no sound (`VideoRequest`'s `fps`, `
 `idle`), which this app's host honours too. What needs no Mac (`remotemac-core`, `remotemac-net`)
 is tested on Linux as well, on each push (`.github/workflows/ci.yml`).
 
-The Rust side is ahead of this app in four places, which the app's own host and viewer don't have yet:
+The Rust side is ahead of this app in five places, which the app's own host and viewer don't have yet:
 
 * **More screens than one.** A Mac shared by the Rust host shows its desktop and up to three screens
   beside it, each a display it makes when a viewer asks for it, to the right of the last, as if a
@@ -263,6 +263,16 @@ The Rust side is ahead of this app in four places, which the app's own host and 
   (`Welcome`'s `extraScreens`): this app's host says none, and a viewer that asks one for a screen it
   hasn't is told so. The Mac still has one camera and one microphone for a viewer's to be: they are
   those of the viewer that has one of its screens opened up, and failing that of its desktop's.
+* **Displays that are put right.** Whatever is made, changed or removed for a viewer, one session at a
+  time, ends with a look at how the displays really are: the desktop a viewer is shown is the main
+  display, and the screens beside it are beside it. What isn't so is put right, and looked at again
+  whenever a display changes; a desktop that won't be the main display is made again once, and failing
+  that the viewer is shown the Mac's own and told why. A viewer can also ask (`Viewer::ask`,
+  `ScreensAsk`; `rmgrid --remove 1@5`, `--reset@5`, `--log@5`) for a screen to be taken away, for all of
+  them to be started over, and for the host's log, which `log::keep_in` keeps (`rmhost --log FILE`). A
+  host says in its `Welcome` that it takes these; this app's says it doesn't. On a Mac with no monitor,
+  `cargo run -p remotemac-macos --example display_recovery` makes real displays and gets them into the
+  states they have gone wrong in.
 * **Sound is held for no longer than the link needs.** Each end holds a little sound so that packets
   arriving unevenly don't break it up, and what is held is delay. How much is now what the link has
   needed in the last ten seconds or so: the deepest the buffer was drawn down and came back from, plus
