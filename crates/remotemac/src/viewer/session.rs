@@ -16,10 +16,11 @@ use remotemac_macos::codec::{VideoDecoder, VideoFrameInfo};
 use remotemac_macos::presenter::{Presented, Surface};
 use remotemac_macos::system;
 use remotemac_macos::view::Viewport;
-use remotemac_net::{CloseReason, ControlChannel, ControlSender, MediaTransport, UdpLink, discovery};
+use remotemac_net::{CloseReason, ControlSender, MediaTransport, UdpLink};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::reach::reach;
 use super::{Event, Inner, Mode, Reason, SessionId, State, Stats, Target, Uplink, ViewerSettings};
 
 enum Command {
@@ -28,6 +29,8 @@ enum Command {
     MediaBound,
     /// The expanded picture's request is due (see [`Session::set_mode`]).
     SendRequest,
+    /// There is somewhere else to look for the Mac (see [`Session::set_elsewhere`]).
+    Elsewhere,
 }
 
 /// How one attempt at a connection ended.
@@ -87,6 +90,8 @@ struct Counters {
 pub(crate) struct Session {
     id: u64,
     target: Target,
+    /// Where else the Mac may be, tried when it isn't at `target`.
+    elsewhere: Mutex<Option<Target>>,
     /// Which of the Mac's screens: 0 its desktop, 1 and up a screen of its own beside it.
     screen: u8,
     access_key: String,
@@ -129,6 +134,7 @@ impl Session {
             Session {
                 id,
                 target,
+                elsewhere: Mutex::new(None),
                 screen,
                 access_key,
                 viewer: Arc::downgrade(viewer),
@@ -176,6 +182,18 @@ impl Session {
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn set_elsewhere(&self, elsewhere: Option<Target>) {
+        let news = {
+            let mut now = self.elsewhere.lock().unwrap();
+            let news = elsewhere.is_some() && *now != elsewhere;
+            *now = elsewhere;
+            news
+        };
+        if news {
+            let _ = self.commands.send(Command::Elsewhere);
+        }
     }
 
     pub(crate) fn surface(&self) -> &Surface {
@@ -484,6 +502,8 @@ impl Session {
                             _ = &mut again => break false,
                             command = commands.recv() => match command {
                                 Some(Command::Close) | None => break true,
+                                // Somewhere new to try is tried now.
+                                Some(Command::Elsewhere) => break false,
                                 Some(_) => {}
                             },
                         }
@@ -526,32 +546,15 @@ impl Session {
         }
     }
 
-    /// Where the target is, as an address to connect to.
-    async fn resolve(&self) -> Result<Vec<SocketAddr>, String> {
-        match &self.target {
-            Target::Address { host, port } => {
-                let found = tokio::net::lookup_host((host.as_str(), *port)).await.map_err(|error| error.to_string())?;
-                // IPv4 first: the address most likely to be reachable on a home network.
-                let mut all: Vec<SocketAddr> = found.collect();
-                all.sort_by_key(|address| !address.is_ipv4());
-                if all.is_empty() { Err("no address for that name".to_string()) } else { Ok(all) }
-            }
-            Target::Found(found) => discovery::resolve(&found.name, &found.domain).await.map_err(|error| error.to_string()),
-        }
-    }
-
     /// One connection, from making it to losing it.
     async fn attempt(self: &Arc<Self>, commands: &mut mpsc::UnboundedReceiver<Command>) -> Outcome {
         let Some(viewer) = self.viewer.upgrade() else { return Outcome::Closed(Reason::Local) };
         let lost = |why: String| Outcome::Lost { why, was_live: false };
 
-        let addresses = match self.resolve().await {
-            Ok(addresses) => addresses,
-            Err(error) => return lost(format!("Couldn't find the host: {error}")),
-        };
-        let mut channel = match ControlChannel::connect(&addresses[..]).await {
+        let elsewhere = self.elsewhere.lock().unwrap().clone();
+        let mut channel = match reach(&self.target, elsewhere.as_ref()).await {
             Ok(channel) => channel,
-            Err(error) => return lost(format!("Couldn't reach the host: {error}")),
+            Err(why) => return lost(why),
         };
         let Some(peer) = channel.peer_addr() else { return lost("Couldn't work out the host's address.".to_string()) };
         let keys = match tokio::time::timeout(Duration::from_secs(10), channel.greet_as_client(&self.access_key)).await {
@@ -670,6 +673,8 @@ impl Session {
                             self.send_request_if_changed(true);
                         }
                     }
+                    // For the next connection: this one has got through.
+                    Some(Command::Elsewhere) => {}
                 },
                 message = reader.read_message() => match message {
                     Ok(message) => if let Some(outcome) = self.handle(&viewer, message, bound) {

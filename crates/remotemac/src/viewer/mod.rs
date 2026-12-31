@@ -9,6 +9,7 @@
 //! One camera, one microphone and one set of speakers serve every session: what the camera and
 //! microphone pick up goes to every Mac that wants it, and the sound played is the expanded Mac's.
 
+mod reach;
 mod session;
 mod standin;
 
@@ -496,6 +497,16 @@ impl Viewer {
         self.inner.sessions.lock().unwrap().insert(id, session.clone());
         session.start();
         SessionId(id)
+    }
+
+    /// Where else a session's Mac may be: its address on a VPN, say, for one that was found on
+    /// a network this Mac may leave. Each time the session connects it looks at its target
+    /// first, and there if the Mac doesn't answer soon. A session that is waiting to try again
+    /// does so now.
+    pub fn set_elsewhere(&self, id: SessionId, elsewhere: Option<Target>) {
+        if let Some(session) = self.inner.session(id.0) {
+            session.set_elsewhere(elsewhere);
+        }
     }
 
     /// End a session and take its picture away. `Closed(Local)` follows.
