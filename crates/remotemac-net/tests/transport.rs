@@ -184,7 +184,7 @@ fn streams_over_udp_sockets() {
     let viewer_address = viewer_socket.local_addr().unwrap();
     let viewer_link = remotemac_net::runtime().block_on(UdpLink::connected(viewer_socket, host_address)).unwrap();
     // The host has one socket for whoever comes: it reads it, and hands each peer its own.
-    let host_link = UdpLink::to_peer(host_socket.clone(), viewer_address);
+    let host_link = UdpLink::to_peer(host_socket.clone(), viewer_address, Some(host_address));
     let reading = host_link.clone();
     remotemac_net::runtime().spawn(async move {
         let mut buffer = vec![0u8; 2048];
@@ -198,4 +198,55 @@ fn streams_over_udp_sockets() {
     assert_eq!(key_requests, 0);
     assert_eq!(host_link.unsent(), 0, "the socket's buffer takes a keyframe's burst");
     assert_eq!(viewer_link.unsent(), 0);
+}
+
+/// A host's one socket is on every address it has. What it sends a viewer comes from the one the
+/// viewer reached, and not from the one the system would have picked.
+#[test]
+fn a_host_answers_from_the_address_it_was_reached_at() {
+    // An address of this machine's network, which nothing sent to 127.0.0.1 comes from by itself.
+    // (Connecting a UDP socket sends nothing.) Without a network there is none to try with.
+    let asking = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let ours = asking.connect("192.0.2.1:9").and_then(|()| asking.local_addr()).map(|address| address.ip()).ok();
+    for (all, viewer_at, reached) in [
+        ("[::]:0", "127.0.0.1:0", Some("127.0.0.1".parse().unwrap())),
+        ("[::]:0", "127.0.0.1:0", ours),
+        ("0.0.0.0:0", "127.0.0.1:0", ours),
+        ("[::]:0", "[::1]:0", Some("::1".parse().unwrap())),
+    ] {
+        let Some(reached) = reached else { continue };
+        let host_socket = Arc::new(remotemac_net::udp::bind(all.parse().unwrap()).unwrap());
+        let port = host_socket.local_addr().unwrap().port();
+        let viewer = std::net::UdpSocket::bind(viewer_at).unwrap();
+        viewer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // As the host's sockets, for both families, say it: IPv4 within IPv6.
+        let both = |address: std::net::SocketAddr| match address {
+            std::net::SocketAddr::V4(v4) if all.starts_with('[') => (v4.ip().to_ipv6_mapped(), v4.port()).into(),
+            address => address,
+        };
+        let from = both((reached, port).into());
+        let link = UdpLink::to_peer(host_socket, both(viewer.local_addr().unwrap()), Some(from));
+        link.send(&[Datagram::from_static(b"picture")]);
+        assert_eq!(link.unsent(), 0);
+        let mut buffer = [0u8; 16];
+        let (length, sender) = viewer.recv_from(&mut buffer).unwrap();
+        assert_eq!((&buffer[..length], sender), (&b"picture"[..], (reached, port).into()));
+    }
+}
+
+/// A viewer's socket goes with its link, though the host never sent a thing to it.
+#[test]
+fn a_closed_link_lets_go_of_its_socket() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for close in [true, false] {
+        let socket = remotemac_net::udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let link = remotemac_net::runtime().block_on(UdpLink::connected(socket, silent.local_addr().unwrap())).unwrap();
+        assert!(std::net::UdpSocket::bind(address).is_err(), "the link has it");
+        if close {
+            link.close();
+        }
+        drop(link);
+        assert!(wait_for(|| std::net::UdpSocket::bind(address).is_ok(), 2.0), "closed: {close}");
+    }
 }

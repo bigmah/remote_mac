@@ -297,7 +297,7 @@ mod macos {
         let viewer_address = viewer_socket.local_addr()?;
         let runtime = remotemac::net::runtime();
         let viewer_link = runtime.block_on(UdpLink::connected(viewer_socket, host_address))?;
-        let host_link = UdpLink::to_peer(host_socket.clone(), viewer_address);
+        let host_link = UdpLink::to_peer(host_socket.clone(), viewer_address, None);
         let reading = host_link.clone();
         runtime.spawn(async move {
             let mut datagram = vec![0u8; 65536];

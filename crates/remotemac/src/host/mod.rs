@@ -507,6 +507,7 @@ impl Server {
         let server = self.clone();
         remotemac_net::runtime().spawn(async move {
             let started = Instant::now();
+            let reached_at = stream.local_addr().ok();
             let greeted = tokio::time::timeout(Duration::from_secs(8), server.greet(stream)).await;
             *server.pending.lock().unwrap() -= 1;
             let Ok(Some((channel, keys, client_name, request))) = greeted else { return };
@@ -535,6 +536,7 @@ impl Server {
                 control.clone(),
                 keys,
                 Handshake::random_nonce(),
+                reached_at,
                 commands,
                 Box::new(move |session, reason| {
                     if let Some(server) = owner.upgrade() {

@@ -186,6 +186,8 @@ pub(crate) struct Session {
     control: ControlSender,
     keys: SessionKeys,
     token: Vec<u8>,
+    /// The address of this Mac that the viewer connected to: its media is sent from there.
+    reached_at: Option<SocketAddr>,
     phase: AtomicU8,
     /// This Mac has been put back as it was before the session: keys let go, speakers back.
     settled: AtomicBool,
@@ -356,6 +358,7 @@ impl Session {
         control: ControlSender,
         keys: SessionKeys,
         token: Vec<u8>,
+        reached_at: Option<SocketAddr>,
         commands: mpsc::UnboundedSender<Command>,
         on_closed: OnClosed,
         on_asked: OnAsked,
@@ -405,6 +408,7 @@ impl Session {
                 control,
                 keys,
                 token,
+                reached_at,
                 phase: AtomicU8::new(AWAITING_MEDIA),
                 settled: AtomicBool::new(false),
                 transport: OnceLock::new(),
@@ -615,7 +619,7 @@ impl Session {
             return None;
         }
         self.phase.compare_exchange(AWAITING_MEDIA, STREAMING, Ordering::AcqRel, Ordering::Acquire).ok()?;
-        let link = UdpLink::to_peer(socket.clone(), peer);
+        let link = UdpLink::to_peer(socket.clone(), peer, self.reached_at);
         let _ = self.media_peer.set(peer);
         let weak = Arc::downgrade(self);
         let transport = MediaTransport::start(link.clone(), &self.keys, move |event| {
